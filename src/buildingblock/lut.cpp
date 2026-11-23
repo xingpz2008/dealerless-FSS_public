@@ -19,6 +19,33 @@ void validatePublicLutShape(int idx_bitlen, int output_bitlen,
     }
 }
 
+void validatePublicLutKey(const PublicLUTData& table,
+                          const PublicLutKeyPack& key) {
+    if (table.Bin != key.idx_bitlen || table.Bout != key.output_bitlen ||
+        static_cast<int>(table.values.size()) != key.table_size) {
+        throw std::invalid_argument("public LUT table does not match key");
+    }
+}
+
+GroupElement evaluatePublicLut(int party_id, uint64_t shift,
+                               const PublicLUTData& table,
+                               const PublicLutKeyPack& key,
+                               GroupElement* full_domain_res,
+                               GroupElement* shifted_full_domain_res) {
+    wrapper::evalAllDPF(party_id, full_domain_res, key.DPFKey);
+    GroupElement output(0, key.output_bitlen);
+    const int index_mask = key.table_size - 1;
+    const int first = (key.table_size - (shift & index_mask)) & index_mask;
+    for (int i = 0; i < key.table_size; ++i) {
+        const GroupElement entry = full_domain_res[(first + i) & index_mask];
+        if (shifted_full_domain_res != nullptr) {
+            shifted_full_domain_res[i] = entry;
+        }
+        output = output + entry * table.values[i];
+    }
+    return output;
+}
+
 }  // namespace
 
 PublicLutKeyPack publicLutOffline(int party_id, const PublicLUTData& table,
@@ -64,35 +91,39 @@ GroupElement publicLut(int party_id, GroupElement input,
                        const PublicLutKeyPack& key,
                        GroupElement* shifted_full_domain_res) {
     validatePublicLutShape(table.Bin, table.Bout, table.values.size());
-    if (table.Bin != key.idx_bitlen || table.Bout != key.output_bitlen ||
-        static_cast<int>(table.values.size()) != key.table_size) {
-        throw std::invalid_argument("public LUT table does not match key");
-    }
-
-    std::vector<GroupElement> full_domain_res(key.table_size);
-    for (int i = 0; i < key.table_size; i++) {
-        full_domain_res[i] = GroupElement(0, key.output_bitlen);
-    }
-    wrapper::evalAllDPF(party_id, full_domain_res.data(), key.DPFKey);
+    validatePublicLutKey(table, key);
 
     GroupElement shift_amount = input - key.random_mask;
     reconstruct(&shift_amount);
+    std::vector<GroupElement> full_domain_res(key.table_size,
+                                              GroupElement(0, key.output_bitlen));
+    return evaluatePublicLut(party_id, shift_amount.value, table, key,
+                             full_domain_res.data(), shifted_full_domain_res);
+}
 
-    std::vector<GroupElement> local_shifted_full_domain_res;
-    if (shifted_full_domain_res == nullptr) {
-        local_shifted_full_domain_res.resize(key.table_size);
-        shifted_full_domain_res = local_shifted_full_domain_res.data();
+void publicLutBatch(int party_id, const GroupElement* inputs, int count,
+                    const PublicLUTData& table, const PublicLutKeyPack* keys,
+                    GroupElement* outputs) {
+    if (count <= 0) {
+        throw std::invalid_argument("public LUT batch requires a positive count");
     }
+    validatePublicLutShape(table.Bin, table.Bout, table.values.size());
+    std::vector<GroupElement> shifts(count);
+    for (int i = 0; i < count; ++i) {
+        validatePublicLutKey(table, keys[i]);
+        if (inputs[i].bitsize != table.Bin) {
+            throw std::invalid_argument("public LUT input bitsize must match table");
+        }
+        shifts[i] = inputs[i] - keys[i].random_mask;
+    }
+    reconstruct(count, shifts.data(), table.Bin);
 
-    GroupElement output(0, key.output_bitlen);
-    const int shift = shift_amount.value % key.table_size;
-    for (int i = 0; i < key.table_size; i++) {
-        const int real_vector_idx =
-            (i + key.table_size - shift) % key.table_size;
-        shifted_full_domain_res[i] = full_domain_res[real_vector_idx];
-        output = output + shifted_full_domain_res[i] * table.values[i];
+    std::vector<GroupElement> full_domain_res(table.values.size(),
+                                              GroupElement(0, table.Bout));
+    for (int i = 0; i < count; ++i) {
+        outputs[i] = evaluatePublicLut(party_id, shifts[i].value, table, keys[i],
+                                       full_domain_res.data(), nullptr);
     }
-    return output;
 }
 
 PrivateLutKey privateLutOffline(int party_id, int idx_bitlen, int lut_bitlen,

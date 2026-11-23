@@ -1,0 +1,71 @@
+from Compiler.oram import demux_matrix
+
+count = int(program.args[1])
+scale = int(program.args[2]) if len(program.args) > 2 else 4
+radius_args = program.args[3:]
+if len(radius_args) == 1 and radius_args[0].startswith('@'):
+    with open(radius_args[0][1:]) as radius_file:
+        radius_args = radius_file.read().split()
+radii = [int(radius) for radius in radius_args] if len(program.args) > 3 else [50, 100, 500, 1000]
+cap = 1 << 14
+index_bits = 16
+half_bits = index_bits // 2
+side = 1 << half_bits
+
+if count < 1 or not 0 <= scale <= 30 or not 1 <= len(radii) <= 255 or not all(radius > 0 for radius in radii):
+    raise ValueError('invalid input size, scale, or radius')
+thresholds = [radius * radius >> (scale + 2) for radius in radii]
+if not 0 < thresholds[0] <= thresholds[-1] <= cap or sorted(set(thresholds)) != thresholds:
+    raise ValueError('thresholds must increase and be at most 16384')
+
+program.set_bit_length(32)
+table = cint.Matrix(side, side)
+signed_limit = 1 << (index_bits - 1)
+values = [min((delta * delta) >> scale, cap)
+          for delta in range(-signed_limit, signed_limit)]
+table.assign_vector(cint(values[signed_limit:] + values[:signed_limit]))
+
+
+def lookup(indices):
+    bits = indices.bit_decompose(index_bits)
+    columns = demux_matrix(bits[:half_bits])
+    rows = demux_matrix(bits[half_bits:])
+    row_values = sint.Matrix(side, indices.size)
+
+    # Select a column in each public row for the whole batch.
+    @for_range_opt(side)
+    def _(row):
+        row_values[row].assign_all(0)
+
+        @for_range_opt(side)
+        def _(column):
+            row_values[row][:] += columns[column][:] * table[row][column]
+
+    # Select the secret row in one vector multiplication.
+    row_values.assign_vector(row_values.get_vector() * rows.get_vector())
+    result = sint.Array(indices.size)
+    result.assign_all(0)
+
+    @for_range_opt(side)
+    def _(row):
+        result[:] += row_values[row][:]
+
+    return result.get_vector()
+
+
+a = sint.Array(2 * count)
+b = sint.Array(2 * count)
+a.input_from(0)
+b.input_from(1)
+
+start_timer(1)
+dx = a[::2] - b[::2]
+dy = a[1::2] - b[1::2]
+squared = lookup(dx) + lookup(dy)
+levels = sum(squared < threshold for threshold in thresholds)
+stop_timer(1)
+
+start_timer(2)
+opened = levels.reveal_to(0)
+stop_timer(2)
+print_ln_to(0, 'levels: %s', opened)

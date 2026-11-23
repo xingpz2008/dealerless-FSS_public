@@ -24,6 +24,10 @@ GroupElement publicLut(int party_id, GroupElement input,
                        const PublicLutKeyPack& key,
                        GroupElement* shifted_full_domain_res = nullptr);
 
+void publicLutBatch(int party_id, const GroupElement* inputs, int count,
+                    const PublicLUTData& table, const PublicLutKeyPack* keys,
+                    GroupElement* outputs);
+
 PrivateLutKey privateLutOffline(int party_id, int idx_bitlen, int lut_bitlen,
                                 const GroupElement* private_list);
 

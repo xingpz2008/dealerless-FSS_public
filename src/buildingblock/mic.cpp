@@ -399,6 +399,28 @@ void mic(int party_id, GroupElement input, const PublicInterval* intervals,
                       key);
 }
 
+void micBatch(int party_id, const GroupElement* inputs, int count,
+              const PublicInterval* intervals, int interval_count,
+              GroupElement* outputs, const MICKeyPack* keys) {
+    if (count <= 0 || interval_count <= 0) {
+        throw std::invalid_argument("MIC batch requires positive input and interval counts");
+    }
+    const int input_bits = keys[0].Bin;
+    std::vector<GroupElement> deltas(count);
+    for (int i = 0; i < count; ++i) {
+        if (inputs[i].bitsize != input_bits || keys[i].Bin != input_bits) {
+            throw std::invalid_argument("MIC batch requires matching input and key bitsizes");
+        }
+        deltas[i] = inputs[i] - keys[i].rho_share;
+    }
+    reconstruct(count, deltas.data(), input_bits);
+
+    for (int i = 0; i < count; ++i) {
+        micWithDeltaValue(party_id, deltas[i].value, intervals, interval_count,
+                          outputs + static_cast<size_t>(i) * interval_count, keys[i]);
+    }
+}
+
 MICBooleanKeyPack micBooleanOffline(int party_id, int Bin) {
     if (Bin <= 0 || Bin >= 32) {
         throw std::invalid_argument("micBooleanOffline requires 0 < Bin < 32");

@@ -10,6 +10,11 @@ MICKeyPack micOffline(int party_id, int Bin, int Bout, GroupElement payload);
 void mic(int party_id, GroupElement input, const PublicInterval* intervals,
          int interval_count, GroupElement* output, const MICKeyPack& key);
 
+// Stores interval_count consecutive shares for each input in order.
+void micBatch(int party_id, const GroupElement* inputs, int count,
+              const PublicInterval* intervals, int interval_count,
+              GroupElement* outputs, const MICKeyPack* keys);
+
 MICBooleanKeyPack micBooleanOffline(int party_id, int Bin);
 
 void micBoolean(int party_id, GroupElement input,
