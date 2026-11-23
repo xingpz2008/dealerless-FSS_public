@@ -12,7 +12,7 @@ namespace dfss::internal {
 namespace {
 
 constexpr std::size_t kParallelPrgExpansionThreshold = 4096;
-const osuCrypto::block kLsbMask = osuCrypto::OneBlock;
+const osuCrypto::block kLsbMask = osuCrypto::toBlock(0, 1);
 const osuCrypto::block kNotLsbMask =
     osuCrypto::toBlock(static_cast<osuCrypto::u64>(~0),
                        static_cast<osuCrypto::u64>(~1));
