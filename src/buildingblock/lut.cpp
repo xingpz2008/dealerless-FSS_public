@@ -1,11 +1,15 @@
 #include "buildingblock/lut.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
 
 #include "mpc/api.h"
+#include "mpc/secure_ops.h"
+#include "fss/dpf.h"
 #include "fss/fss_wrapper.h"
+#include "fss/internal/ggm.h"
 
 namespace dfss {
 
@@ -84,6 +88,55 @@ PublicLutKeyPack publicLutOffline(int party_id, int idx_bitlen,
         party_id, idx_bitlen, one, &output.random_mask, dpf_options);
     output.suffixBits = output.DPFKey.suffixBits;
     return output;
+}
+
+void publicLutOfflineBatch(int party_id, const PublicLUTData& table,
+                           PublicLutKeyPack* keys, int count,
+                           PublicLutOptions options) {
+    validatePublicLutShape(table.Bin, table.Bout, table.values.size());
+    if (count <= 0) {
+        throw std::invalid_argument("publicLutOfflineBatch requires a positive count");
+    }
+    const int suffix = !options.early_termination ? 0 :
+        (options.suffix_bits >= 0 ? options.suffix_bits :
+         defaultETSuffixBits(table.Bin, table.Bout, options.lambda_bits));
+    if (suffix == 0) {
+        for (int i = 0; i < count; ++i) {
+            keys[i] = publicLutOffline(party_id, table.Bin, table.Bout, options);
+        }
+        return;
+    }
+    if (suffix >= table.Bin) {
+        throw std::invalid_argument("public LUT suffix must be smaller than its input width");
+    }
+
+    const GroupElement one(party_id - SERVER, table.Bout);
+    const int batch_size = internal::fullTreeKeyGenBatchSize(
+        std::max(table.Bin - suffix, 2 * suffix));
+    auto rng = secure_prng();
+    for (int offset = 0; offset < count;) {
+        const int size = std::min(batch_size, count - offset);
+        std::vector<GroupElement> masks(size);
+        std::vector<BooleanElement> alpha_bits(size * table.Bin);
+        std::vector<DPFKeyPack> dpf_keys(size);
+        for (auto& mask : masks) {
+            mask = random_ge_from_prng(rng, table.Bin);
+        }
+        BitDecBatch(party_id, masks.data(), size, table.Bin, alpha_bits.data(), peer);
+        keyGenETBatch(party_id, table.Bin, table.Bout, suffix, alpha_bits.data(),
+                      one, dpf_keys.data(), size);
+        for (int i = 0; i < size; ++i) {
+            auto& key = keys[offset + i];
+            key.idx_bitlen = table.Bin;
+            key.output_bitlen = table.Bout;
+            key.table_size = 1 << table.Bin;
+            key.earlyTermination = true;
+            key.suffixBits = suffix;
+            key.random_mask = masks[i];
+            key.DPFKey = std::move(dpf_keys[i]);
+        }
+        offset += size;
+    }
 }
 
 GroupElement publicLut(int party_id, GroupElement input,

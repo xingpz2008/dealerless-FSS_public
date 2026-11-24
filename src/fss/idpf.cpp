@@ -1,5 +1,7 @@
 #include "fss/idpf.h"
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -33,117 +35,107 @@ namespace dfss {
 DPFKeyPack keyGeniDPF(int party_id, int Bin, int Bout,
                       const BooleanElement* alpha_bits,
                       const GroupElement* beta_per_level) {
-    ensureSupportedFullTreeBits(Bin, "dfss::keyGeniDPF");
-
-    auto rng = secure_prng();
-    auto s = rng.get<osuCrypto::block>();
-    const size_t leafCapacity = size_t(1) << Bin;
-    const size_t halfCapacity = (leafCapacity > 1) ? (leafCapacity / 2) : 1;
-    auto largeLevelNodes =
-        std::make_unique<osuCrypto::block[]>(leafCapacity);
-    auto smallLevelNodes =
-        std::make_unique<osuCrypto::block[]>(halfCapacity);
-    auto largeControlBits = std::make_unique<BooleanElement[]>(leafCapacity);
-    auto smallControlBits = std::make_unique<BooleanElement[]>(halfCapacity);
-    osuCrypto::block* levelNodes =
-        (Bin % 2 == 0) ? largeLevelNodes.get() : smallLevelNodes.get();
-    osuCrypto::block* nextLevelNodes =
-        (Bin % 2 == 0) ? smallLevelNodes.get() : largeLevelNodes.get();
-    BooleanElement* levelControlBits =
-        (Bin % 2 == 0) ? largeControlBits.get() : smallControlBits.get();
-    BooleanElement* nextLevelControlBits =
-        (Bin % 2 == 0) ? smallControlBits.get() : largeControlBits.get();
-
-    levelNodes[0] = s;
-    levelControlBits[0] = static_cast<BooleanElement>(party_id - 2);
-
-    auto tau = makeKeyArray<BooleanElement>(Bin * 2);
-    auto scw = makeKeyArray<osuCrypto::block>(Bin + 1);
-    auto W_CW = makeKeyArray<GroupElement>(Bin);
-    std::vector<BooleanElement> payload_choices(Bin);
-    std::vector<GroupElement> W_CW_0(Bin, GroupElement(0, Bout));
-    std::vector<GroupElement> W_CW_1(Bin, GroupElement(0, Bout));
-    scw[0] = s;
-    for (int i = 0; i < Bin; i++) {
-        W_CW[i].bitsize = Bout;
-    }
-
-    for (int i = 0; i < Bin; i++) {
-        osuCrypto::block leftChildren = osuCrypto::ZeroBlock;
-        osuCrypto::block rightChildren = osuCrypto::ZeroBlock;
-        const size_t expandNum = size_t(1) << i;
-        internal::expandDpfPrgLevel(levelNodes, nextLevelNodes, expandNum,
-                                    leftChildren, rightChildren);
-
-        const uint8_t mux_input =
-            alpha_bits[i] ^ static_cast<BooleanElement>(party_id - 2);
-        osuCrypto::block sigma =
-            multiplexer2(party_id, mux_input, leftChildren, rightChildren,
-                         peer);
-        BooleanElement tau_0 =
-            blockLsb(leftChildren) ^ alpha_bits[i] ^
-            static_cast<BooleanElement>(party_id - 2);
-        BooleanElement tau_1 = blockLsb(rightChildren) ^ alpha_bits[i];
-
-        BooleanElement tau_bits[2] = {tau_0, tau_1};
-        reconstruct(&sigma, tau_bits, 2);
-        tau_0 = tau_bits[0];
-        tau_1 = tau_bits[1];
-
-        tau[i * 2] = tau_0;
-        tau[i * 2 + 1] = tau_1;
-        scw[i + 1] = sigma;
-
-        for (size_t j = 0; j < expandNum; j++) {
-            nextLevelControlBits[2 * j] = blockLsb(nextLevelNodes[2 * j]);
-            nextLevelControlBits[2 * j + 1] =
-                blockLsb(nextLevelNodes[2 * j + 1]);
-            if (levelControlBits[j] == static_cast<BooleanElement>(1)) {
-                nextLevelNodes[2 * j] =
-                    nextLevelNodes[2 * j] ^ scw[i + 1];
-                nextLevelNodes[2 * j + 1] =
-                    nextLevelNodes[2 * j + 1] ^ scw[i + 1];
-                nextLevelControlBits[2 * j] =
-                    nextLevelControlBits[2 * j] ^ tau_0;
-                nextLevelControlBits[2 * j + 1] =
-                    nextLevelControlBits[2 * j + 1] ^ tau_1;
-            }
-        }
-
-        std::swap(levelNodes, nextLevelNodes);
-        std::swap(levelControlBits, nextLevelControlBits);
-
-        uint64_t controlBitSum = 0;
-        uint64_t levelSum = 0;
-        for (size_t j = 0; j < 2 * expandNum; j++) {
-            const osuCrypto::block label = internal::setBlockLsb(
-                levelNodes[j],
-                static_cast<osuCrypto::u8>(levelControlBits[j]));
-            const uint64_t converted =
-                internal::convertPayload_iDPF(Bout, label);
-            levelSum += converted;
-            controlBitSum += static_cast<uint64_t>(levelControlBits[j]);
-        }
-
-        const BooleanElement t =
-            internal::dpfPayloadChoiceBit(party_id, controlBitSum, 1);
-        GroupElement sign(((party_id - 2) == 1) ? 1 : -1, Bout);
-        payload_choices[i] = t;
-        W_CW_0[i] = beta_per_level[i] + levelSum * sign;
-        W_CW_1[i] = -beta_per_level[i] + levelSum * (-sign);
-    }
-    multiplexer2(party_id, payload_choices.data(), W_CW_0.data(),
-                 W_CW_1.data(), W_CW.data(), Bin, peer);
-    reconstruct(Bin, W_CW.data(), Bout);
-
     DPFKeyPack key;
-    key.Bin = Bin;
-    key.Bout = Bout;
-    key.groupSize = 1;
-    key.k = scw;
-    key.g = W_CW;
-    key.v = tau;
+    keyGeniDPFBatch(party_id, Bin, Bout, alpha_bits, beta_per_level, &key, 1);
     return key;
+}
+
+void keyGeniDPFBatch(int party_id, int Bin, int Bout,
+                      const BooleanElement* alpha_bits,
+                      const GroupElement* beta_per_level,
+                      DPFKeyPack* keys, int count) {
+    ensureSupportedFullTreeBits(Bin, "dfss::keyGeniDPFBatch");
+    if (count <= 0 || count > std::numeric_limits<int>::max() / std::max(2, Bin)) {
+        throw std::invalid_argument("dfss::keyGeniDPFBatch invalid key count");
+    }
+    const auto party_bit = static_cast<BooleanElement>(party_id - SERVER);
+    const GroupElement sign(party_bit == 1 ? 1 : -1, Bout);
+    auto rng = secure_prng();
+    std::vector<internal::KeyGenTreeLevels<osuCrypto::block>> nodes;
+    std::vector<internal::KeyGenTreeLevels<BooleanElement>> control;
+    nodes.reserve(count);
+    control.reserve(count);
+    for (int key = 0; key < count; ++key) {
+        nodes.emplace_back(Bin);
+        control.emplace_back(Bin);
+        auto& pack = keys[key];
+        pack.Bin = Bin;
+        pack.Bout = Bout;
+        pack.groupSize = 1;
+        pack.k = makeKeyArray<osuCrypto::block>(Bin + 1);
+        pack.g = makeKeyArray<GroupElement>(Bin);
+        pack.v = makeKeyArray<BooleanElement>(2 * Bin);
+        pack.k[0] = nodes[key].current[0] = rng.get<osuCrypto::block>();
+        control[key].current[0] = party_bit;
+    }
+
+    std::vector<osuCrypto::block> left(count), right(count), sigma(count);
+    std::vector<BooleanElement> mux_inputs(count), tau(2 * count);
+    const int payload_count = Bin * count;
+    std::vector<BooleanElement> payload_choices(payload_count);
+    std::vector<GroupElement> cw0(payload_count), cw1(payload_count);
+    std::vector<GroupElement> payload_cw(payload_count, GroupElement(0, Bout));
+
+    for (int level = 0; level < Bin; ++level) {
+        const size_t level_size = size_t(1) << level;
+        for (int key = 0; key < count; ++key) {
+            const auto bit = alpha_bits[key * Bin + level];
+            internal::expandDpfPrgLevel(nodes[key].current.get(), nodes[key].next.get(),
+                                        level_size, left[key], right[key]);
+            mux_inputs[key] = bit ^ party_bit;
+            tau[2 * key] = blockLsb(left[key]) ^ bit ^ party_bit;
+            tau[2 * key + 1] = blockLsb(right[key]) ^ bit;
+        }
+        multiplexer2(party_id, mux_inputs, left.data(), right.data(),
+                     sigma.data(), count, peer);
+        reconstruct(count, sigma.data(), tau.data(), 2 * count);
+
+        for (int key = 0; key < count; ++key) {
+            const auto tau0 = tau[2 * key];
+            const auto tau1 = tau[2 * key + 1];
+            keys[key].k[level + 1] = sigma[key];
+            keys[key].v[2 * level] = tau0;
+            keys[key].v[2 * level + 1] = tau1;
+
+            auto& next = nodes[key].next;
+            const auto& current_control = control[key].current;
+            auto& next_control = control[key].next;
+            uint64_t control_sum = 0;
+            uint64_t level_sum = 0;
+            for (size_t j = 0; j < level_size; ++j) {
+                next_control[2 * j] = blockLsb(next[2 * j]);
+                next_control[2 * j + 1] = blockLsb(next[2 * j + 1]);
+                if (current_control[j]) {
+                    next[2 * j] = next[2 * j] ^ sigma[key];
+                    next[2 * j + 1] = next[2 * j + 1] ^ sigma[key];
+                    next_control[2 * j] ^= tau0;
+                    next_control[2 * j + 1] ^= tau1;
+                }
+            }
+            for (size_t j = 0; j < 2 * level_size; ++j) {
+                const auto label = internal::setBlockLsb(next[j], next_control[j]);
+                level_sum += internal::convertPayload_iDPF(Bout, label);
+                control_sum += next_control[j];
+            }
+            nodes[key].current.swap(next);
+            control[key].current.swap(next_control);
+
+            const int slot = key * Bin + level;
+            payload_choices[slot] =
+                internal::dpfPayloadChoiceBit(party_id, control_sum, 1);
+            cw0[slot] = beta_per_level[level] + level_sum * sign;
+            cw1[slot] = -beta_per_level[level] + level_sum * (-sign);
+        }
+    }
+
+    if (payload_count > 0) {
+        multiplexer2(party_id, payload_choices.data(), cw0.data(), cw1.data(),
+                     payload_cw.data(), payload_count, peer);
+        reconstruct(payload_count, payload_cw.data(), Bout);
+        for (int key = 0; key < count; ++key) {
+            std::copy_n(payload_cw.data() + key * Bin, Bin, keys[key].g.data());
+        }
+    }
 }
 
 DPFKeyPack keyGeniDPFBit(int party_id, int Bin,

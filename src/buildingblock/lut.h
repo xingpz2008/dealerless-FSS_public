@@ -19,6 +19,10 @@ PublicLutKeyPack publicLutOffline(int party_id, int idx_bitlen,
                                   int output_bitlen,
                                   PublicLutOptions options = {});
 
+void publicLutOfflineBatch(int party_id, const PublicLUTData& table,
+                           PublicLutKeyPack* keys, int count,
+                           PublicLutOptions options = {});
+
 GroupElement publicLut(int party_id, GroupElement input,
                        const PublicLUTData& table,
                        const PublicLutKeyPack& key,

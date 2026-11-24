@@ -14,7 +14,9 @@
 
 #include "mpc/secure_ops.h"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -903,135 +905,161 @@ u8 check_bit_overflow(int party_id, u8 x_share, u8 r_prev_share, Peer* player){
 std::vector<u8> BitDec(int party_id, GroupElement input, int bits,
                        Peer* player) {
     std::vector<u8> output(bits);
-    u8 carry_share = 0;
-    // Convert additive shares to MSB-first Boolean shares of the represented
-    // value. DPF traversal consumes the path from MSB to LSB.
-    for (int i = 0; i < bits; i++) {
-        const u8 x_share = input[bits - i - 1];
-        output[bits - i - 1] = x_share ^ carry_share;
-
-        u8 and_left[2] = {0, x_share};
-        u8 and_right[2] = {0, carry_share};
-        if (party_id == SERVER) {
-            and_left[0] = x_share;
-        } else if (party_id == CLIENT) {
-            and_right[0] = x_share;
-        } else {
-            throw std::invalid_argument("BitDec unsupported party");
-        }
-        u8 and_output[2] = {0, 0};
-        and_wrapper(party_id, and_left, and_right, and_output, 2, player);
-        carry_share = and_output[0] ^ and_output[1];
-    }
+    BitDecBatch(party_id, &input, 1, bits, output.data(), player);
     return output;
+}
+
+void BitDecBatch(int party_id, const GroupElement* inputs, int count, int bits,
+                 u8* output, Peer* player) {
+    if (party_id != SERVER && party_id != CLIENT) {
+        throw std::invalid_argument("BitDec unsupported party");
+    }
+    if (bits < 0 || count <= 0 ||
+        count > std::numeric_limits<int>::max() / std::max(2, bits)) {
+        throw std::invalid_argument("BitDec invalid dimensions");
+    }
+    std::vector<u8> carry(count, 0);
+    std::vector<u8> left(2 * count, 0);
+    std::vector<u8> right(2 * count, 0);
+    std::vector<u8> products(2 * count);
+    // Propagate carries from LSB to MSB across independent inputs in lockstep.
+    // Each output still stores its bits in MSB-first traversal order.
+    for (int bit = bits - 1; bit >= 0; --bit) {
+        for (int i = 0; i < count; ++i) {
+            const u8 x_share = inputs[i][bit];
+            output[i * bits + bit] = x_share ^ carry[i];
+            if (party_id == SERVER) {
+                left[i] = x_share;
+            } else {
+                right[i] = x_share;
+            }
+            left[count + i] = x_share;
+            right[count + i] = carry[i];
+        }
+        and_wrapper(party_id, left.data(), right.data(), products.data(),
+                    2 * count, player);
+        for (int i = 0; i < count; ++i) {
+            carry[i] = products[i] ^ products[count + i];
+        }
+    }
 }
 
 void booleanOneHotFromBits(int party_id, const u8* eta_bits, int bits,
                            u8* output, Peer* player) {
-    if (bits < 0 || bits >= 31) {
+    booleanOneHotFromBitsBatch(party_id, eta_bits, 1, bits, bits, output, player);
+}
+
+void booleanOneHotFromBitsBatch(int party_id, const u8* eta_bits, int count,
+                                int bits, int stride, u8* output, Peer* player) {
+    if (bits < 0 || bits >= 31 || count <= 0 || stride < bits) {
         throw std::invalid_argument(
-            "booleanOneHotFromBits requires 0 <= bits < 31");
+            "invalid one-hot bit width, stride or key count");
     }
     const int length = 1 << bits;
     const int word_count = packed_word_count(length);
-    const uint64_t eta_share = pack_msb_bits_as_index(eta_bits, bits);
+    const size_t rows = static_cast<size_t>(count) * length;
+    if (rows > static_cast<size_t>(std::numeric_limits<int>::max()) / word_count) {
+        throw std::invalid_argument("one-hot OT batch is too large");
+    }
+    const size_t words = rows * word_count;
+    std::vector<int> eta_shares(count, 0);
+    if (bits > 0) {
+        for (int key = 0; key < count; ++key) {
+            eta_shares[key] =
+                pack_msb_bits_as_index(eta_bits + static_cast<size_t>(key) * stride, bits);
+        }
+    }
+
     auto rng = secure_prng();
+    std::vector<block> ot_rows(words);
+    std::vector<u8> v(rows);
+    std::vector<uint64_t> s(static_cast<size_t>(count) * word_count);
+    std::vector<PackedBits> m(length, PackedBits(word_count, 0));
 
     if (party_id == SERVER) {
-        // SERVER plays the ROT sender and later derives the row/column parity
-        // shares R and C from the selected matrix rows.
-        std::vector<PackedBits> r0(length, PackedBits(word_count, 0));
-        std::vector<PackedBits> r1(length, PackedBits(word_count, 0));
-        std::vector<PackedBits> m(length, PackedBits(word_count, 0));
-        for (int i = 0; i < length; i++) {
-            PackedBits delta = random_packed_bits(rng, length);
-            for (int word = 0; word < word_count; word++) {
-                block r0_block;
-                player->send_cot(osuCrypto::toBlock(0, delta[word]),
-                                 &r0_block, 1, false);
-                r0[i][word] =
-                    static_cast<uint64_t>(_mm_cvtsi128_si64x(r0_block));
-                r1[i][word] = r0[i][word] ^ delta[word];
+        std::vector<block> correlations(words);
+        for (size_t i = 0; i < rows; ++i) {
+            const PackedBits delta = random_packed_bits(rng, length);
+            for (int word = 0; word < word_count; ++word) {
+                correlations[i * word_count + word] = osuCrypto::toBlock(0, delta[word]);
             }
-            mask_packed_bits(r0[i], length);
-            mask_packed_bits(r1[i], length);
         }
-
-        std::vector<u8> v(length);
-        player->recv_u8(v.data(), length);
-        for (int i = 0; i < length; i++) {
-            m[i] = (v[i] & 1) ? r1[i] : r0[i];
-        }
-
-        PackedBits r_out(word_count, 0);
-        PackedBits c_out(word_count, 0);
-        for (int i = 0; i < length; i++) {
-            u8 r_bit = 0;
-            u8 c_bit = 0;
-            for (int j = 0; j < length; j++) {
-                r_bit ^= packed_bit(m[j ^ i], i);
-                c_bit ^= packed_bit(m[i ^ j], j);
+        player->send_cot(correlations.data(), ot_rows.data(),
+                         static_cast<int>(words), false);
+        player->recv_u8(v.data(), static_cast<int>(rows));
+        for (int key = 0; key < count; ++key) {
+            const int eta_share = eta_shares[key];
+            for (int row = 0; row < length; ++row) {
+                const size_t index = static_cast<size_t>(key) * length + row;
+                for (int word = 0; word < word_count; ++word) {
+                    const size_t slot = index * word_count + word;
+                    block selected = ot_rows[slot];
+                    if (v[index] & 1) {
+                        selected = selected ^ correlations[slot];
+                    }
+                    m[row][word] = static_cast<uint64_t>(_mm_cvtsi128_si64x(selected));
+                }
+                mask_packed_bits(m[row], length);
             }
-            set_packed_bit(r_out, i, r_bit);
-            set_packed_bit(c_out, i, c_bit);
-        }
 
-        PackedBits s = c_out;
-        set_packed_bit(s, static_cast<int>(eta_share),
-                       packed_bit(s, static_cast<int>(eta_share)) ^ 1);
-        // Send S = e_{eta_0} xor C. CLIENT shifts it by eta_1 and combines it
-        // with W.
-        player->send_u64(s.data(), word_count);
-        for (int i = 0; i < length; i++) {
-            output[i] = packed_bit(r_out, i);
+            PackedBits c(word_count, 0);
+            for (int i = 0; i < length; ++i) {
+                u8 r_bit = 0;
+                u8 c_bit = 0;
+                for (int j = 0; j < length; ++j) {
+                    r_bit ^= packed_bit(m[j ^ i], i);
+                    c_bit ^= packed_bit(m[i ^ j], j);
+                }
+                output[static_cast<size_t>(key) * length + i] = r_bit;
+                set_packed_bit(c, i, c_bit ^ static_cast<u8>(i == eta_share));
+            }
+            std::copy(c.begin(), c.end(), s.data() + key * word_count);
         }
+        player->send_u64(s.data(), static_cast<int>(s.size()));
         return;
     }
 
     if (party_id == CLIENT) {
-        // CLIENT receives one ROT row per index, masks its index share into v,
-        // then computes the W correction vector.
-        std::vector<u8> beta(length);
-        std::vector<PackedBits> m(length, PackedBits(word_count, 0));
-        for (int i = 0; i < length; i++) {
-            beta[i] = static_cast<u8>(rng.get<uint8_t>() & 1);
-            for (int word = 0; word < word_count; word++) {
-                block received;
-                bool choice = beta[i] != 0;
-                player->recv_cot(&received, 1, &choice, false);
-                m[i][word] =
-                    static_cast<uint64_t>(_mm_cvtsi128_si64x(received));
+        std::vector<u8> choices(words);
+        for (int key = 0; key < count; ++key) {
+            const int eta_share = eta_shares[key];
+            for (int row = 0; row < length; ++row) {
+                const size_t index = static_cast<size_t>(key) * length + row;
+                const u8 beta = rng.get<uint8_t>() & 1;
+                std::fill_n(choices.data() + index * word_count, word_count, beta);
+                v[index] = beta ^ static_cast<u8>(row == eta_share);
             }
-            mask_packed_bits(m[i], length);
         }
-
-        std::vector<u8> v(length);
-        for (int i = 0; i < length; i++) {
-            v[i] = beta[i] ^ static_cast<u8>(i == eta_share);
-        }
-        player->send_u8(v.data(), length);
-
-        PackedBits w_out(word_count, 0);
-        for (int i = 0; i < length; i++) {
-            const uint64_t theta = eta_share ^ static_cast<uint64_t>(i);
-            u8 w_bit = 0;
-            for (int j = 0; j < length; j++) {
-                if (static_cast<uint64_t>(j) != theta) {
-                    w_bit ^= packed_bit(m[j ^ i], i);
+        player->recv_cot(ot_rows.data(), static_cast<int>(words), choices.data(), false);
+        player->send_u8(v.data(), static_cast<int>(rows));
+        player->recv_u64(s.data(), static_cast<int>(s.size()));
+        for (int key = 0; key < count; ++key) {
+            const int eta_share = eta_shares[key];
+            for (int row = 0; row < length; ++row) {
+                const size_t index = static_cast<size_t>(key) * length + row;
+                for (int word = 0; word < word_count; ++word) {
+                    m[row][word] = static_cast<uint64_t>(
+                        _mm_cvtsi128_si64x(ot_rows[index * word_count + word]));
                 }
-                if (j != i) {
-                    w_bit ^= packed_bit(m[theta ^ static_cast<uint64_t>(j)], j);
-                }
+                mask_packed_bits(m[row], length);
             }
-            set_packed_bit(w_out, i, w_bit);
-        }
 
-        PackedBits s(word_count, 0);
-        player->recv_u64(s.data(), word_count);
-        mask_packed_bits(s, length);
-        for (int i = 0; i < length; i++) {
-            output[i] = packed_bit(s, i ^ static_cast<int>(eta_share)) ^
-                        packed_bit(w_out, i);
+            const auto first = s.begin() + key * word_count;
+            const PackedBits shifted(first, first + word_count);
+            for (int i = 0; i < length; ++i) {
+                const int theta = eta_share ^ i;
+                u8 w_bit = 0;
+                for (int j = 0; j < length; ++j) {
+                    if (j != theta) {
+                        w_bit ^= packed_bit(m[j ^ i], i);
+                    }
+                    if (j != i) {
+                        w_bit ^= packed_bit(m[theta ^ j], j);
+                    }
+                }
+                output[static_cast<size_t>(key) * length + i] =
+                    packed_bit(shifted, theta) ^ w_bit;
+            }
         }
         return;
     }

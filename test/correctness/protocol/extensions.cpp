@@ -86,6 +86,27 @@ void check_mic(ResultLog& log) {
                      wrap_expected, kBout);
     freeMICKeyPack(wrap_key);
 
+    constexpr int batch_size = 3;
+    MICKeyPack keys[batch_size];
+    dfss::micOfflineBatch(party, kBin, kBout,
+                          split_share(payload_value, kBout, 87), keys, batch_size);
+    const uint64_t clear_inputs[batch_size] = {0, 5, 15};
+    GroupElement inputs[batch_size];
+    GroupElement outputs[batch_size * interval_count];
+    for (int i = 0; i < batch_size; ++i) {
+        inputs[i] = split_share(clear_inputs[i], kBin, i + 11);
+    }
+    dfss::micBatch(party, inputs, batch_size, intervals, interval_count, outputs, keys);
+    for (int i = 0; i < batch_size; ++i) {
+        std::vector<uint64_t> expected(interval_count);
+        for (int j = 0; j < interval_count; ++j) {
+            expected[j] = (intervals[j].left <= clear_inputs[i] &&
+                           clear_inputs[i] < intervals[j].right) ? payload_value : 0;
+        }
+        log.check_vector("MIC batched key " + std::to_string(i),
+                         outputs + i * interval_count, expected, kBout);
+    }
+
     for (uint64_t input : {uint64_t(0), uint64_t(3), uint64_t(5),
                            uint64_t(11), uint64_t(12), uint64_t(15)}) {
         MICBooleanKeyPack key = dfss::micBooleanOffline(party, kBin);
@@ -251,6 +272,23 @@ void check_public_lut_et_mode(ResultLog& log) {
         "et_public_lut_party_" + std::to_string(party) + ".bin");
     savePublicLUT(path, generated);
     PublicLUTData table = loadPublicLUT(path);
+
+    // Cross the batch boundary and check that keys retain the input order.
+    constexpr int batch_size = 259;
+    std::vector<PublicLutKeyPack> batch_keys(batch_size);
+    std::vector<GroupElement> batch_inputs(batch_size), batch_outputs(batch_size);
+    std::vector<uint64_t> batch_expected(batch_size);
+    for (int i = 0; i < batch_size; ++i) {
+        const uint64_t input = i % (1 << kBin);
+        batch_inputs[i] = split_share(input, kBin, i + 41);
+        batch_expected[i] = reduce_to_bits(generator(input), kBout);
+    }
+    dfss::PublicLutOptions batch_options;
+    batch_options.suffix_bits = 2;
+    dfss::publicLutOfflineBatch(party, table, batch_keys.data(), batch_size, batch_options);
+    dfss::publicLutBatch(party, batch_inputs.data(), batch_size, table, batch_keys.data(),
+                         batch_outputs.data());
+    log.check_vector("public LUT ET batched keys", batch_outputs.data(), batch_expected, kBout);
 
     constexpr int entries = 1 << kBin;
     for (uint64_t input : {uint64_t(0), uint64_t(4),

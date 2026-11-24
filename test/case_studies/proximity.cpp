@@ -109,11 +109,8 @@ void screen(const Point* points, int count, const PublicLUTData& table,
     std::vector<MICKeyPack> micKeys(count);
     const GroupElement one(party - SERVER, levelBits);
     measure(offline, true, [&] {
-        for (int row = 0; row < count; ++row) {
-            lutKeys[2 * row] = dfss::publicLutOffline(party, table);
-            lutKeys[2 * row + 1] = dfss::publicLutOffline(party, table);
-            micKeys[row] = dfss::micOffline(party, coordinateBits, levelBits, one);
-        }
+        dfss::publicLutOfflineBatch(party, table, lutKeys.data(), 2 * count);
+        dfss::micOfflineBatch(party, coordinateBits, levelBits, one, micKeys.data(), count);
     });
 
     std::vector<GroupElement> coordinates(2 * count);

@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <chrono>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -117,16 +118,22 @@ void reconstruct(int32_t size, block* arr) {
 }
 
 void reconstruct(block* block_input, u8* bit_arr, int bit_size) {
-    if (bit_size < 0) {
-        throw std::invalid_argument("reconstruct requires non-negative bit size");
+    reconstruct(1, block_input, bit_arr, bit_size);
+}
+
+void reconstruct(int block_count, block* blocks, u8* bit_arr, int bit_size) {
+    if (bit_size < 0 || block_count <= 0 ||
+        block_count > (std::numeric_limits<int>::max() - bit_size) /
+                          static_cast<int>(sizeof(block))) {
+        throw std::invalid_argument("invalid mixed block and bit reconstruction size");
     }
 
     auto start = std::chrono::steady_clock::now();
-    const int block_bytes = static_cast<int>(sizeof(block));
+    const int block_bytes = block_count * static_cast<int>(sizeof(block));
     const int total_bytes = block_bytes + bit_size;
     std::vector<uint8_t> send_buf(total_bytes);
     std::vector<uint8_t> recv_buf(total_bytes);
-    std::memcpy(send_buf.data(), block_input, block_bytes);
+    std::memcpy(send_buf.data(), blocks, block_bytes);
     if (bit_size > 0) {
         std::memcpy(send_buf.data() + block_bytes, bit_arr, bit_size);
     }
@@ -148,8 +155,7 @@ void reconstruct(block* block_input, u8* bit_arr, int bit_size) {
         }
     };
 
-    // DPF layer CW opens are tiny (one block plus a few bits); spawning
-    // threads for those small buffers costs more than the extra safety helps.
+    // Exchange small correction words directly to avoid thread startup.
     if (kParallelReconstruct && total_bytes > 1024) {
         std::thread send_thread(send_buffer);
         std::thread recv_thread(recv_buffer);
@@ -160,9 +166,12 @@ void reconstruct(block* block_input, u8* bit_arr, int bit_size) {
         recv_buffer();
     }
 
-    block remote_block;
-    std::memcpy(&remote_block, recv_buf.data(), block_bytes);
-    *block_input = *block_input ^ remote_block;
+    for (int i = 0; i < block_count; i++) {
+        block remote_block;
+        std::memcpy(&remote_block, recv_buf.data() + i * sizeof(block),
+                    sizeof(block));
+        blocks[i] = blocks[i] ^ remote_block;
+    }
     for (int i = 0; i < bit_size; i++) {
         bit_arr[i] ^= recv_buf[block_bytes + i];
     }

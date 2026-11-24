@@ -120,8 +120,14 @@ u8 check_bit_overflow(int party_id, u8 x_share, u8 r_prev_share, Peer* player);
 std::vector<u8> BitDec(int party_id, GroupElement input, int bits,
                        Peer* player);
 
+// Stores bits consecutive MSB-first shares for each additive input.
+void BitDecBatch(int party_id, const GroupElement* inputs, int count, int bits,
+                 u8* output, Peer* player);
+
 void booleanOneHotFromBits(int party_id, const u8* eta_bits, int bits,
                            u8* output, Peer* player);
+void booleanOneHotFromBitsBatch(int party_id, const u8* eta_bits, int count,
+                                int bits, int stride, u8* output, Peer* player);
 
 GroupElement cross_term_gen(int party_id, const GroupElement* input, bool hold_arithmetic, Peer* player);
 

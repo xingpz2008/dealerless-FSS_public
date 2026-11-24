@@ -53,6 +53,11 @@ DPFKeyPack keyGenET(int party_id, int Bin, int Bout,
 DPFKeyPack keyGenET(int party_id, int Bin, int Bout, int suffixBits,
                     const BooleanElement* alpha_bits, GroupElement beta);
 
+// Each key consumes Bin consecutive MSB-first bits and uses the same payload.
+void keyGenETBatch(int party_id, int Bin, int Bout, int suffixBits,
+                   const BooleanElement* alpha_bits, GroupElement beta,
+                   DPFKeyPack* keys, int count);
+
 void evalET(int party_id, GroupElement* output, uint64_t public_x,
             const DPFKeyPack& key);
 

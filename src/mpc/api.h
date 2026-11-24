@@ -75,6 +75,7 @@ void reconstruct(int32_t size, u8* arr);
 void reconstruct(block* input);
 void reconstruct(int32_t size, block* arr);
 void reconstruct(block* block_input, u8* bit_arr, int bit_size);
+void reconstruct(int block_count, block* blocks, u8* bit_arr, int bit_size);
 
 inline void assert_failed(const char* file, int line, const char* function,
                           const char* expression) {

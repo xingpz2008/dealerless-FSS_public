@@ -6,7 +6,9 @@
 #include <vector>
 
 #include "mpc/api.h"
+#include "mpc/secure_ops.h"
 #include "fss/fss_wrapper.h"
+#include "fss/idpf.h"
 #include "fss/internal/ggm.h"
 #include "fss/internal/payload_conversion.h"
 
@@ -352,39 +354,55 @@ void micBooleanWithDeltaValue(int party_id, uint64_t delta_value,
 }  // namespace
 
 MICKeyPack micOffline(int party_id, int Bin, int Bout, GroupElement payload) {
+    MICKeyPack key;
+    micOfflineBatch(party_id, Bin, Bout, payload, &key, 1);
+    return key;
+}
+
+void micOfflineBatch(int party_id, int Bin, int Bout, GroupElement payload,
+                     MICKeyPack* keys, int count) {
     if (Bin <= 0 || Bin >= 32) {
         throw std::invalid_argument("micOffline requires 0 < Bin < 32");
     }
     if (payload.bitsize != Bout) {
         throw std::invalid_argument("micOffline payload bitsize must equal Bout");
     }
-
-    std::vector<GroupElement> level_payloads(Bin);
-    for (int i = 0; i < Bin; i++) {
-        level_payloads[i] = payload;
+    if (count <= 0) {
+        throw std::invalid_argument("micOfflineBatch requires a positive count");
     }
-    GroupElement rho_share;
-    DPFKeyPack idpf_key =
-        wrapper::keyGenRandomiDPF(party_id, Bin, level_payloads.data(),
-                                  &rho_share);
-
-    const osuCrypto::block root_label = internal::setBlockLsb(
-        idpf_key.k[0], static_cast<osuCrypto::u8>(party_id - SERVER));
-    const uint64_t root_converted_value =
-        internal::convertPayload_iDPF(Bout, root_label);
-    GroupElement root_converted(root_converted_value, Bout);
-    GroupElement root_cw_share =
-        -payload + (party_id == SERVER ? root_converted : -root_converted);
-    reconstruct(&root_cw_share);
-
-    MICKeyPack key;
-    key.Bin = Bin;
-    key.Bout = Bout;
-    key.rho_share = rho_share;
-    key.payload_share = payload;
-    key.root_payload_cw = root_cw_share;
-    key.iDPFKey = idpf_key;
-    return key;
+    const std::vector<GroupElement> level_payloads(Bin, payload);
+    const int batch_size = internal::fullTreeKeyGenBatchSize(Bin);
+    auto rng = secure_prng();
+    for (int offset = 0; offset < count;) {
+        const int size = std::min(batch_size, count - offset);
+        std::vector<GroupElement> masks(size);
+        std::vector<BooleanElement> alpha_bits(size * Bin);
+        std::vector<DPFKeyPack> idpf_keys(size);
+        std::vector<GroupElement> root_cws(size);
+        for (auto& mask : masks) {
+            mask = random_ge_from_prng(rng, Bin);
+        }
+        BitDecBatch(party_id, masks.data(), size, Bin, alpha_bits.data(), peer);
+        keyGeniDPFBatch(party_id, Bin, Bout, alpha_bits.data(), level_payloads.data(),
+                        idpf_keys.data(), size);
+        for (int i = 0; i < size; ++i) {
+            const auto root = internal::setBlockLsb(
+                idpf_keys[i].k[0], static_cast<osuCrypto::u8>(party_id - SERVER));
+            const GroupElement converted(internal::convertPayload_iDPF(Bout, root), Bout);
+            root_cws[i] = -payload + (party_id == SERVER ? converted : -converted);
+        }
+        reconstruct(size, root_cws.data(), Bout);
+        for (int i = 0; i < size; ++i) {
+            auto& key = keys[offset + i];
+            key.Bin = Bin;
+            key.Bout = Bout;
+            key.rho_share = masks[i];
+            key.payload_share = payload;
+            key.root_payload_cw = root_cws[i];
+            key.iDPFKey = std::move(idpf_keys[i]);
+        }
+        offset += size;
+    }
 }
 
 void mic(int party_id, GroupElement input, const PublicInterval* intervals,

@@ -14,6 +14,12 @@ DPFKeyPack keyGeniDPF(int party_id, int Bin, int Bout,
                       const BooleanElement* alpha_bits,
                       const GroupElement* beta_per_level);
 
+// Each key consumes Bin consecutive MSB-first bits and uses the same payloads.
+void keyGeniDPFBatch(int party_id, int Bin, int Bout,
+                      const BooleanElement* alpha_bits,
+                      const GroupElement* beta_per_level,
+                      DPFKeyPack* keys, int count);
+
 DPFKeyPack keyGeniDPFBit(int party_id, int Bin,
                          const BooleanElement* alpha_bits);
 

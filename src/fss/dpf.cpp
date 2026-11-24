@@ -1,7 +1,9 @@
 #include "fss/dpf.h"
 
+#include <algorithm>
 #include <cassert>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -401,6 +403,14 @@ DPFKeyPack keyGenET(int party_id, int Bin, int Bout,
 
 DPFKeyPack keyGenET(int party_id, int Bin, int Bout, int suffixBits,
                     const BooleanElement* alpha_bits, GroupElement beta) {
+    DPFKeyPack key;
+    keyGenETBatch(party_id, Bin, Bout, suffixBits, alpha_bits, beta, &key, 1);
+    return key;
+}
+
+void keyGenETBatch(int party_id, int Bin, int Bout, int suffixBits,
+                   const BooleanElement* alpha_bits, GroupElement beta,
+                   DPFKeyPack* keys, int count) {
     ensureSupportedFullTreeBits(Bin, "dfss::keyGenET");
     if (Bin <= 0) {
         throw std::invalid_argument("dfss::keyGenET requires Bin > 0");
@@ -412,8 +422,15 @@ DPFKeyPack keyGenET(int party_id, int Bin, int Bout, int suffixBits,
         throw std::invalid_argument(
             "dfss::keyGenET requires 0 <= suffixBits < Bin");
     }
+    const int vectorSize = 1 << suffixBits;
+    if (count <= 0 || count > std::numeric_limits<int>::max() / std::max(Bin, vectorSize)) {
+        throw std::invalid_argument("dfss::keyGenETBatch invalid key count");
+    }
     if (suffixBits == 0) {
-        return keyGenCorrelatedDPF(party_id, Bin, Bout, alpha_bits, beta);
+        for (int key = 0; key < count; ++key) {
+            keys[key] = keyGenCorrelatedDPF(party_id, Bin, Bout, alpha_bits + key * Bin, beta);
+        }
+        return;
     }
 
     const int defaultSuffixBits = defaultETSuffixBits(Bin, Bout);
@@ -425,191 +442,153 @@ DPFKeyPack keyGenET(int party_id, int Bin, int Bout, int suffixBits,
     }
 
     const int prefixBits = Bin - suffixBits;
-    const int vectorSize = 1 << suffixBits;
     const int party_bit = party_id - SERVER;
     auto rng = secure_prng();
+    const GroupElement zero(0, Bout);
+    const GroupElement sign(party_bit == 1 ? 1 : -1, Bout);
+    beta.bitsize = Bout;
 
-    // Use the same local cGGM root setup as full DPF, but expand only to the
-    // prefix depth h = Bin - suffixBits.
-    osuCrypto::block root = rng.get<osuCrypto::block>();
-    root = internal::setBlockLsb(root, static_cast<osuCrypto::u8>(party_bit));
-    const osuCrypto::block delta_share = root;
-
-    std::vector<BooleanElement> real_idx(Bin);
-    for (int i = 0; i < Bin; i++) {
-        real_idx[i] = static_cast<BooleanElement>(alpha_bits[i] & 1);
-    }
-
-    std::vector<BooleanElement> suffix_one_hot(vectorSize, 0);
-    booleanOneHotFromBits(party_id, real_idx.data() + prefixBits, suffixBits,
-                          suffix_one_hot.data(), peer);
-
-    // OHG gives Boolean shares of e_eta; arithmetic MUXes lift those bits to
-    // the vector payload B, selecting between 0 and beta.
-    std::vector<GroupElement> payload_vector(vectorSize);
-    std::vector<GroupElement> suffix_payload(vectorSize);
-    for (int i = 0; i < vectorSize; i++) {
-        payload_vector[i] = beta;
-        payload_vector[i].bitsize = Bout;
-        suffix_payload[i] = GroupElement(0, Bout);
-    }
+    // Keep each one-hot suffix and its payload independent within the batch.
+    const int payload_count = count * vectorSize;
+    std::vector<BooleanElement> suffix_one_hot(payload_count);
+    booleanOneHotFromBitsBatch(party_id, alpha_bits + prefixBits, count,
+                               suffixBits, Bin, suffix_one_hot.data(), peer);
+    const std::vector<GroupElement> payload_vector(payload_count, beta);
+    std::vector<GroupElement> suffix_payload(payload_count, zero);
     multiplexer(party_id, suffix_one_hot, payload_vector.data(),
-                suffix_payload.data(), vectorSize, peer);
+                suffix_payload.data(), payload_count, peer);
 
-    const size_t leafCapacity = size_t(1) << prefixBits;
-    const size_t halfCapacity = (leafCapacity > 1) ? (leafCapacity / 2) : 1;
-    auto largeLevelNodes =
-        std::make_unique<osuCrypto::block[]>(leafCapacity);
-    auto smallLevelNodes =
-        std::make_unique<osuCrypto::block[]>(halfCapacity);
-    osuCrypto::block* levelNodes =
-        (prefixBits % 2 == 0) ? largeLevelNodes.get()
-                              : smallLevelNodes.get();
-    osuCrypto::block* nextLevelNodes =
-        (prefixBits % 2 == 0) ? smallLevelNodes.get()
-                              : largeLevelNodes.get();
-    levelNodes[0] = root;
-
-    auto tau = makeKeyArray<BooleanElement>(prefixBits * 2);
-    auto scw = makeKeyArray<osuCrypto::block>(prefixBits + 1);
-    scw[0] = root;
-    for (int i = 0; i < prefixBits * 2; i++) {
-        tau[i] = 0;
-    }
-
-    std::vector<osuCrypto::block> delta_selected(prefixBits > 1 ? prefixBits - 1
-                                                                : 0);
-    if (prefixBits > 1) {
-        std::vector<BooleanElement> alpha_bar_shares(prefixBits - 1);
-        std::vector<osuCrypto::block> delta_choices(prefixBits - 1,
-                                                    delta_share);
-        for (int i = 0; i < prefixBits - 1; i++) {
-            alpha_bar_shares[i] =
-                real_idx[i] ^ static_cast<BooleanElement>(1 - party_bit);
+    std::vector<internal::KeyGenTreeLevels<osuCrypto::block>> nodes;
+    nodes.reserve(count);
+    const int internal_layers = prefixBits - 1;
+    const int internal_count = count * internal_layers;
+    std::vector<osuCrypto::block> delta_choices(internal_count);
+    std::vector<osuCrypto::block> delta_selected(internal_count);
+    std::vector<BooleanElement> alpha_bar_shares(internal_count);
+    for (int key = 0; key < count; ++key) {
+        auto& pack = keys[key];
+        pack.Bin = Bin;
+        pack.Bout = Bout;
+        pack.groupSize = vectorSize;
+        pack.prefixBits = prefixBits;
+        pack.suffixBits = suffixBits;
+        pack.vectorSize = vectorSize;
+        pack.k = makeKeyArray<osuCrypto::block>(prefixBits + 1);
+        pack.g = makeKeyArray<GroupElement>(vectorSize);
+        pack.v = makeKeyArray<BooleanElement>(2 * prefixBits);
+        std::fill_n(pack.v.data(), 2 * prefixBits, 0);
+        nodes.emplace_back(prefixBits);
+        const auto root = internal::setBlockLsb(rng.get<osuCrypto::block>(), party_bit);
+        pack.k[0] = nodes[key].current[0] = root;
+        for (int level = 0; level < internal_layers; ++level) {
+            const int slot = key * internal_layers + level;
+            delta_choices[slot] = root;
+            alpha_bar_shares[slot] = (alpha_bits[key * Bin + level] & 1) ^ (1 - party_bit);
         }
-        bitBlockMultiply(party_id, alpha_bar_shares.data(),
-                         delta_choices.data(), delta_selected.data(),
-                         prefixBits - 1, peer);
     }
+    bitBlockMultiply(party_id, alpha_bar_shares.data(), delta_choices.data(),
+                     delta_selected.data(), internal_count, peer);
 
-    // Generate cGGM layer correction words for the retained prefix tree.
-    for (int i = 0; i < prefixBits - 1; i++) {
-        const size_t levelSize = size_t(1) << i;
-
-        osuCrypto::block levelHashXor = osuCrypto::ZeroBlock;
-        for (size_t j = 0; j < levelSize; j++) {
-            levelHashXor = levelHashXor ^ internal::ccrHash(levelNodes[j]);
+    // Open one correction per tree together at each retained cGGM layer.
+    std::vector<osuCrypto::block> layer_cws(count);
+    for (int level = 0; level < internal_layers; ++level) {
+        const size_t level_size = size_t(1) << level;
+        for (int key = 0; key < count; ++key) {
+            const auto& tree = nodes[key];
+            auto cw = delta_selected[key * internal_layers + level];
+            for (size_t j = 0; j < level_size; ++j) {
+                tree.next[2 * j] = internal::ccrHash(tree.current[j]);
+                cw = cw ^ tree.next[2 * j];
+            }
+            layer_cws[key] = cw;
         }
-
-        osuCrypto::block layer_cw = levelHashXor ^ delta_selected[i];
-        reconstruct(&layer_cw);
-        scw[i + 1] = layer_cw;
-
-        for (size_t j = 0; j < levelSize; j++) {
-            const osuCrypto::block current = levelNodes[j];
-            const BooleanElement controlBit = blockLsb(current);
-            const osuCrypto::block hashed = internal::ccrHash(current);
-            const osuCrypto::block correction =
-                controlBit ? layer_cw : osuCrypto::ZeroBlock;
-            nextLevelNodes[2 * j] = hashed ^ correction;
-            nextLevelNodes[2 * j + 1] = hashed ^ current ^ correction;
+        reconstruct(count, layer_cws.data());
+        for (int key = 0; key < count; ++key) {
+            auto& tree = nodes[key];
+            keys[key].k[level + 1] = layer_cws[key];
+            for (size_t j = 0; j < level_size; ++j) {
+                const auto current = tree.current[j];
+                const auto correction = blockLsb(current) ? layer_cws[key] : osuCrypto::ZeroBlock;
+                tree.next[2 * j] = tree.next[2 * j] ^ correction;
+                tree.next[2 * j + 1] = tree.next[2 * j] ^ current;
+            }
+            tree.current.swap(tree.next);
         }
-        std::swap(levelNodes, nextLevelNodes);
     }
 
-    // Generate the leaf correction at the termination level h.
-    const size_t penultimateSize = size_t(1) << (prefixBits - 1);
-    const BooleanElement alpha_bar_last =
-        real_idx[prefixBits - 1] ^ static_cast<BooleanElement>(1 - party_bit);
-    osuCrypto::block high0 = osuCrypto::ZeroBlock;
-    osuCrypto::block high1 = osuCrypto::ZeroBlock;
-    BooleanElement low0 = 0;
-    BooleanElement low1 = 0;
-    for (size_t j = 0; j < penultimateSize; j++) {
-        const osuCrypto::block q0 = internal::ccrHash(levelNodes[j]);
-        const osuCrypto::block q1 =
-            internal::ccrHash(levelNodes[j] ^ osuCrypto::OneBlock);
-        high0 = high0 ^ internal::clearBlockLsb(q0);
-        high1 = high1 ^ internal::clearBlockLsb(q1);
-        low0 ^= blockLsb(q0);
-        low1 ^= blockLsb(q1);
+    const size_t penultimate_size = size_t(1) << internal_layers;
+    std::vector<osuCrypto::block> high_diff(count), high_selected(count);
+    std::vector<BooleanElement> alpha_bar_last(count), low_cws(2 * count);
+    for (int key = 0; key < count; ++key) {
+        const auto bit = alpha_bits[key * Bin + internal_layers] & 1;
+        alpha_bar_last[key] = bit ^ (1 - party_bit);
+        auto high0 = osuCrypto::ZeroBlock;
+        auto high1 = osuCrypto::ZeroBlock;
+        auto& tree = nodes[key];
+        for (size_t j = 0; j < penultimate_size; ++j) {
+            tree.next[2 * j] = internal::ccrHash(tree.current[j]);
+            tree.next[2 * j + 1] = internal::ccrHash(tree.current[j] ^ osuCrypto::OneBlock);
+            high0 = high0 ^ tree.next[2 * j];
+            high1 = high1 ^ tree.next[2 * j + 1];
+        }
+        layer_cws[key] = internal::clearBlockLsb(high0);
+        high_diff[key] = internal::clearBlockLsb(high0 ^ high1);
+        low_cws[2 * key] = blockLsb(high0) ^ bit ^ party_bit;
+        low_cws[2 * key + 1] = blockLsb(high1) ^ bit;
     }
-
-    const osuCrypto::block high_diff = high0 ^ high1;
-    osuCrypto::block high_selected = osuCrypto::ZeroBlock;
-    bitBlockMultiply(party_id, &alpha_bar_last, &high_diff, &high_selected, 1,
-                     peer);
-    osuCrypto::block hcw = high0 ^ high_selected;
-    BooleanElement lcw0 =
-        low0 ^ real_idx[prefixBits - 1] ^ static_cast<BooleanElement>(party_bit);
-    BooleanElement lcw1 = low1 ^ real_idx[prefixBits - 1];
-    BooleanElement lcw_bits[2] = {lcw0, lcw1};
-    reconstruct(&hcw, lcw_bits, 2);
-    lcw0 = lcw_bits[0];
-    lcw1 = lcw_bits[1];
-    hcw = internal::clearBlockLsb(hcw);
-    scw[prefixBits] = hcw;
-    tau[2 * (prefixBits - 1)] = lcw0;
-    tau[2 * (prefixBits - 1) + 1] = lcw1;
-
-    const osuCrypto::block leafCw0 = internal::setBlockLsb(hcw, lcw0);
-    const osuCrypto::block leafCw1 = internal::setBlockLsb(hcw, lcw1);
-    for (size_t j = 0; j < penultimateSize; j++) {
-        const osuCrypto::block current = levelNodes[j];
-        const BooleanElement controlBit = blockLsb(current);
-        const osuCrypto::block q0 = internal::ccrHash(current);
-        const osuCrypto::block q1 =
-            internal::ccrHash(current ^ osuCrypto::OneBlock);
-        nextLevelNodes[2 * j] =
-            q0 ^ (controlBit ? leafCw0 : osuCrypto::ZeroBlock);
-        nextLevelNodes[2 * j + 1] =
-            q1 ^ (controlBit ? leafCw1 : osuCrypto::ZeroBlock);
+    bitBlockMultiply(party_id, alpha_bar_last.data(), high_diff.data(),
+                     high_selected.data(), count, peer);
+    for (int key = 0; key < count; ++key) {
+        layer_cws[key] = layer_cws[key] ^ high_selected[key];
     }
-    std::swap(levelNodes, nextLevelNodes);
+    reconstruct(count, layer_cws.data(), low_cws.data(), 2 * count);
 
-    std::vector<GroupElement> convertedSum(vectorSize, GroupElement(0, Bout));
-    std::vector<uint64_t> convertedScratch(vectorSize, 0);
-    uint64_t controlBitSum = 0;
-    for (size_t node = 0; node < leafCapacity; node++) {
-        // Parse the terminated label as s_h || t_h, hash the seed part s_h,
-        // then ConvertL expands that vector seed into L ring values.
-        const osuCrypto::block vectorSeed =
-            internal::ccrHash(internal::clearBlockLsb(levelNodes[node]));
-        internal::addConvertedBlockVectorToSums(
-            Bout, vectorSize, vectorSeed, convertedScratch, convertedSum);
-        controlBitSum += static_cast<uint64_t>(blockLsb(levelNodes[node]));
+    std::vector<GroupElement> cw0(payload_count), cw1(payload_count);
+    std::vector<GroupElement> payload_cw(payload_count, zero);
+    std::vector<BooleanElement> payload_choices(payload_count);
+    std::vector<GroupElement> converted_sum(vectorSize, zero);
+    std::vector<uint64_t> converted_scratch(vectorSize);
+    for (int key = 0; key < count; ++key) {
+        auto& tree = nodes[key];
+        auto& pack = keys[key];
+        const auto hcw = internal::clearBlockLsb(layer_cws[key]);
+        const auto lcw0 = low_cws[2 * key];
+        const auto lcw1 = low_cws[2 * key + 1];
+        pack.k[prefixBits] = hcw;
+        pack.v[2 * internal_layers] = lcw0;
+        pack.v[2 * internal_layers + 1] = lcw1;
+        const auto leaf_cw0 = internal::setBlockLsb(hcw, lcw0);
+        const auto leaf_cw1 = internal::setBlockLsb(hcw, lcw1);
+        std::fill(converted_sum.begin(), converted_sum.end(), zero);
+        uint64_t control_sum = 0;
+        for (size_t j = 0; j < penultimate_size; ++j) {
+            auto q0 = tree.next[2 * j];
+            auto q1 = tree.next[2 * j + 1];
+            if (blockLsb(tree.current[j])) {
+                q0 = q0 ^ leaf_cw0;
+                q1 = q1 ^ leaf_cw1;
+            }
+            for (const auto& label : {q0, q1}) {
+                const auto seed = internal::ccrHash(internal::clearBlockLsb(label));
+                internal::addConvertedBlockVectorToSums(
+                    Bout, vectorSize, seed, converted_scratch, converted_sum);
+                control_sum += blockLsb(label);
+            }
+        }
+        const auto choice = internal::dpfPayloadChoiceBit(party_id, control_sum, 1);
+        for (int suffix = 0; suffix < vectorSize; ++suffix) {
+            const int slot = key * vectorSize + suffix;
+            cw0[slot] = suffix_payload[slot] + converted_sum[suffix] * sign;
+            cw1[slot] = -suffix_payload[slot] + converted_sum[suffix] * (-sign);
+            payload_choices[slot] = choice;
+        }
     }
-
-    // One MUX choice derived from the second LSB is shared across all vector
-    // coordinates, then the vector payload correction word is opened.
-    const BooleanElement payload_choice =
-        internal::dpfPayloadChoiceBit(party_id, controlBitSum, 1);
-    GroupElement sign(party_bit == 1 ? 1 : -1, Bout);
-    std::vector<GroupElement> W_CW_0(vectorSize);
-    std::vector<GroupElement> W_CW_1(vectorSize);
-    auto W_CW = makeKeyArray<GroupElement>(vectorSize);
-    for (int suffix = 0; suffix < vectorSize; suffix++) {
-        W_CW_0[suffix] = suffix_payload[suffix] + convertedSum[suffix] * sign;
-        W_CW_1[suffix] =
-            -suffix_payload[suffix] + convertedSum[suffix] * (-sign);
-        W_CW[suffix] = GroupElement(0, Bout);
+    multiplexer2(party_id, payload_choices.data(), cw0.data(), cw1.data(),
+                 payload_cw.data(), payload_count, peer);
+    reconstruct(payload_count, payload_cw.data(), Bout);
+    for (int key = 0; key < count; ++key) {
+        std::copy_n(payload_cw.data() + key * vectorSize, vectorSize, keys[key].g.data());
     }
-    std::vector<BooleanElement> payload_choices(vectorSize, payload_choice);
-    multiplexer2(party_id, payload_choices.data(), W_CW_0.data(),
-                 W_CW_1.data(), W_CW.data(), vectorSize, peer);
-    reconstruct(vectorSize, W_CW.data(), Bout);
-
-    DPFKeyPack key;
-    key.Bin = Bin;
-    key.Bout = Bout;
-    key.groupSize = vectorSize;
-    key.prefixBits = prefixBits;
-    key.suffixBits = suffixBits;
-    key.vectorSize = vectorSize;
-    key.k = scw;
-    key.g = W_CW;
-    key.v = tau;
-    return key;
 }
 
 void evalET(int party_id, GroupElement* output, uint64_t public_x,

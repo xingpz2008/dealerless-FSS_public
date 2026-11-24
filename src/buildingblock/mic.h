@@ -6,6 +6,8 @@
 namespace dfss {
 
 MICKeyPack micOffline(int party_id, int Bin, int Bout, GroupElement payload);
+void micOfflineBatch(int party_id, int Bin, int Bout, GroupElement payload,
+                     MICKeyPack* keys, int count);
 
 void mic(int party_id, GroupElement input, const PublicInterval* intervals,
          int interval_count, GroupElement* output, const MICKeyPack& key);
