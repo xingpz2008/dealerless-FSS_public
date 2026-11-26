@@ -286,7 +286,7 @@ def average_per_repeat(row, column, scale):
     return row_float(row, column) / repeat / scale
 
 
-def paper_metric(row, column, scale):
+def paper_metric(row, column, scale=1):
     if row is None:
         return ""
     return f"{average_per_repeat(row, column, scale):.6g}"
@@ -360,8 +360,7 @@ def write_paper_summary(path, rows):
                         offline_row, "total_comm_bytes_sum_sent", 1024.0
                     ),
                     "offline_rounds": paper_metric(
-                        offline_row, "peer_rounds_max",
-                        max(1, row_int(offline_row, "repeat"))
+                        offline_row, "peer_rounds_max"
                     ),
                     "online_time_ms": paper_metric(
                         online_row, "time_us_max", 1000.0
@@ -370,8 +369,7 @@ def write_paper_summary(path, rows):
                         online_row, "total_comm_bytes_sum_sent", 1024.0
                     ),
                     "online_rounds": paper_metric(
-                        online_row, "peer_rounds_max",
-                        max(1, row_int(online_row, "repeat"))
+                        online_row, "peer_rounds_max"
                     ),
                     "plaintext_max_abs_error": paper_error(
                         accuracy_row, "plaintext_max_abs_error"
@@ -398,8 +396,7 @@ def write_paper_summary(path, rows):
                         offline_row, "total_comm_bytes_sum_sent", 1024.0
                     ),
                     "offline_rounds": paper_metric(
-                        offline_row, "peer_rounds_max",
-                        max(1, row_int(offline_row, "repeat"))
+                        offline_row, "peer_rounds_max"
                     ),
                     "online_time_ms": "",
                     "online_comm_KiB": "",
