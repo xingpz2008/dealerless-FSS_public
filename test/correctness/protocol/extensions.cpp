@@ -1,4 +1,5 @@
 #include "cases.h"
+#include "mpc/secure_ops.h"
 
 // dFSS extension correctness cases built on MIC, OHG, DPF-ET, and PolyEval.
 
@@ -33,9 +34,53 @@ std::string correctnessArtifactPath(const std::string& filename) {
     return "build/correctness-logs/" + filename;
 }
 
+void checkBlockCot(ResultLog& log) {
+    for (bool reverse : {false, true}) {
+        const int sender = reverse ? CLIENT : SERVER;
+        for (int count : {1, 64, 65}) {
+            std::vector<block> correlations(count), outputs(count);
+            std::vector<uint8_t> choices(count);
+            for (int i = 0; i < count; ++i) {
+                correlations[i] = osuCrypto::toBlock(0x8a7b6c5d4e3f2100ULL + i,
+                                                       0x0123456789abcdefULL - i);
+                choices[i] = (i + 1) % 2;
+            }
+            if (party == sender) {
+                peer->send_cot(correlations.data(), outputs.data(), count, reverse);
+            } else {
+                peer->recv_cot(outputs.data(), count, choices.data(), reverse);
+            }
+            for (int i : {0, count - 1}) {
+                log.check_block("block COT width " + std::to_string(count) +
+                                    (reverse ? " reverse" : " forward"),
+                                outputs[i], choices[i] ? correlations[i] : osuCrypto::ZeroBlock);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void check_mic(ResultLog& log) {
+    checkBlockCot(log);
+    constexpr int mask_count = 3;
+    for (int bits : {1, 16, 24, 64}) {
+        std::vector<BooleanElement> bit_shares(mask_count * bits);
+        GroupElement masks[mask_count];
+        dfss::sampleRandomMaskShares(party, bits, masks, bit_shares.data(),
+                                     mask_count, peer);
+        reconstruct(static_cast<int>(bit_shares.size()), bit_shares.data());
+        for (int i = 0; i < mask_count; ++i) {
+            uint64_t expected = 0;
+            for (int bit = 0; bit < bits; ++bit) {
+                expected = (expected << 1) | bit_shares[i * bits + bit];
+            }
+            log.check_scalar("random mask bits and ring share width " +
+                                 std::to_string(bits),
+                             masks[i], expected);
+        }
+    }
+
     constexpr uint64_t payload_value = 17;
     constexpr int interval_count = 6;
     const PublicInterval intervals[interval_count] = {

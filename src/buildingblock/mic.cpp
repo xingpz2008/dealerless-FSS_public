@@ -372,17 +372,13 @@ void micOfflineBatch(int party_id, int Bin, int Bout, GroupElement payload,
     }
     const std::vector<GroupElement> level_payloads(Bin, payload);
     const int batch_size = internal::fullTreeKeyGenBatchSize(Bin);
-    auto rng = secure_prng();
     for (int offset = 0; offset < count;) {
         const int size = std::min(batch_size, count - offset);
         std::vector<GroupElement> masks(size);
         std::vector<BooleanElement> alpha_bits(size * Bin);
         std::vector<DPFKeyPack> idpf_keys(size);
         std::vector<GroupElement> root_cws(size);
-        for (auto& mask : masks) {
-            mask = random_ge_from_prng(rng, Bin);
-        }
-        BitDecBatch(party_id, masks.data(), size, Bin, alpha_bits.data(), peer);
+        sampleRandomMaskShares(party_id, Bin, masks.data(), alpha_bits.data(), size, peer);
         keyGeniDPFBatch(party_id, Bin, Bout, alpha_bits.data(), level_payloads.data(),
                         idpf_keys.data(), size);
         for (int i = 0; i < size; ++i) {

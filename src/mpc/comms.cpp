@@ -24,6 +24,7 @@ SOFTWARE.
 #include "mpc/comms.h"
 #include "mpc/api.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -603,10 +604,9 @@ void Peer::send_cot(const osuCrypto::block* input, osuCrypto::block* output,
         return;
     }
     auto rng = secure_prng();
-    std::vector<std::array<uint64_t, 2>> low_msgs(size);
-    std::vector<std::array<uint64_t, 2>> high_msgs(size);
-    std::vector<uint64_t*> low_ptrs(size);
-    std::vector<uint64_t*> high_ptrs(size);
+    const size_t total = 2 * static_cast<size_t>(size);
+    std::vector<std::array<uint64_t, 2>> messages(total);
+    std::vector<uint64_t*> pointers(total);
     for (int i = 0; i < size; i++) {
         const uint64_t low = rng.get<uint64_t>();
         const uint64_t high = rng.get<uint64_t>();
@@ -614,15 +614,19 @@ void Peer::send_cot(const osuCrypto::block* input, osuCrypto::block* output,
         uint64_t corr_high;
         split_block(input[i], &corr_low, &corr_high);
         output[i] = make_block_from_limbs(low, high);
-        low_msgs[i][0] = low;
-        low_msgs[i][1] = low ^ corr_low;
-        high_msgs[i][0] = high;
-        high_msgs[i][1] = high ^ corr_high;
-        low_ptrs[i] = low_msgs[i].data();
-        high_ptrs[i] = high_msgs[i].data();
+        const size_t high_index = static_cast<size_t>(size) + i;
+        messages[i] = {low, low ^ corr_low};
+        messages[high_index] = {high, high ^ corr_high};
+        pointers[i] = messages[i].data();
+        pointers[high_index] = messages[high_index].data();
     }
-    send_ot_u64(using_aux_iknp, low_ptrs.data(), size, 64);
-    send_ot_u64(using_aux_iknp, high_ptrs.data(), size, 64);
+    // Keep both independent limb OTs in the cached extension for small calls.
+    if (size <= ot_precompute_batch_size_ / 2) {
+        send_ot_u64(using_aux_iknp, pointers.data(), 2 * size, 64);
+    } else {
+        send_ot_u64(using_aux_iknp, pointers.data(), size, 64);
+        send_ot_u64(using_aux_iknp, pointers.data() + size, size, 64);
+    }
 }
 
 void Peer::recv_cot(osuCrypto::block* recv_arr, int size, bool* sel,
@@ -642,16 +646,21 @@ void Peer::recv_cot(osuCrypto::block* recv_arr, int size, uint8_t* sel,
     if (size <= 0) {
         return;
     }
-    std::vector<uint8_t> choice(size);
-    std::vector<uint64_t> low(size);
-    std::vector<uint64_t> high(size);
+    const size_t total = 2 * static_cast<size_t>(size);
+    std::vector<uint8_t> choice(total);
+    std::vector<uint64_t> limbs(total);
     for (int i = 0; i < size; i++) {
         choice[i] = static_cast<uint8_t>(sel[i] != 0);
     }
-    recv_ot_u64(using_aux_iknp, low.data(), choice.data(), size, 64);
-    recv_ot_u64(using_aux_iknp, high.data(), choice.data(), size, 64);
+    if (size <= ot_precompute_batch_size_ / 2) {
+        std::copy_n(choice.data(), size, choice.data() + size);
+        recv_ot_u64(using_aux_iknp, limbs.data(), choice.data(), 2 * size, 64);
+    } else {
+        recv_ot_u64(using_aux_iknp, limbs.data(), choice.data(), size, 64);
+        recv_ot_u64(using_aux_iknp, limbs.data() + size, choice.data(), size, 64);
+    }
     for (int i = 0; i < size; i++) {
-        recv_arr[i] = make_block_from_limbs(low[i], high[i]);
+        recv_arr[i] = make_block_from_limbs(limbs[i], limbs[static_cast<size_t>(size) + i]);
     }
 }
 

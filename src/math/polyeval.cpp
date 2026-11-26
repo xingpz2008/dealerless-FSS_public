@@ -1,12 +1,16 @@
 #include "math/polyeval.h"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "mpc/secure_ops.h"
 #include "mpc/api.h"
+#include "buildingblock/comparison.h"
 #include "buildingblock/mic.h"
 #include "buildingblock/ring_extension.h"
 #include "buildingblock/truncation.h"
@@ -302,11 +306,16 @@ MICPolyEvalKeyPack micPolyEvalOffline(
     if (segment_count <= 0) {
         throw std::invalid_argument("micPolyEvalOffline requires segments");
     }
-    const int wide_bits = poly.Bout + poly.degree * poly.scale;
-    if (wide_bits < poly.Bin || wide_bits <= 0 || wide_bits > 63) {
+    const int64_t truncation = int64_t(poly.degree) * poly.scale;
+    const int64_t widened_bits = poly.Bout + truncation;
+    if (widened_bits < poly.Bin || widened_bits <= 0 || widened_bits > 63) {
         throw std::invalid_argument(
             "micPolyEvalOffline requires Bin <= Bout + degree*scale <= 63");
     }
+    if (poly.degree > std::numeric_limits<int>::max() / 4 || truncation >= 31) {
+        throw std::invalid_argument("micPolyEvalOffline preprocessing dimensions are too large");
+    }
+    const int wide_bits = static_cast<int>(widened_bits);
 
     MICPolyEvalKeyPack key;
     key.Bin = poly.Bin;
@@ -317,53 +326,54 @@ MICPolyEvalKeyPack micPolyEvalOffline(
     key.segment_count = segment_count;
 
     GroupElement one(static_cast<uint64_t>(party_id - SERVER), wide_bits);
-    key.MICKey = micOffline(party_id, poly.Bin, wide_bits, one);
     if (poly.degree > 0 && wide_bits != poly.Bin) {
-        key.ExtKey = signedRingExtendOffline(party_id, poly.Bin, wide_bits);
+        // The selection and sign masks are independent and use the same ring widths.
+        std::array<MICKeyPack, 2> mic_keys;
+        micOfflineBatch(party_id, poly.Bin, wide_bits, one, mic_keys.data(),
+                        static_cast<int>(mic_keys.size()));
+        key.MICKey = std::move(mic_keys[0]);
+        key.ExtKey.input_bits = poly.Bin;
+        key.ExtKey.output_bits = wide_bits;
+        key.ExtKey.SignKey = {poly.Bin, wide_bits, 0, std::move(mic_keys[1])};
+        key.ExtKey.CarryKey = comparisonOffline(party_id, poly.Bin + 1, wide_bits, one);
+    } else {
+        key.MICKey = micOffline(party_id, poly.Bin, wide_bits, one);
     }
-    if (poly.degree * poly.scale > 0) {
+    if (truncation > 0) {
         key.TruncKey = signedTruncateOffline(
-            party_id, wide_bits, poly.degree * poly.scale);
+            party_id, wide_bits, static_cast<int>(truncation));
     }
 
     key.r_powers = makeKeyArray<GroupElement>(poly.degree + 1);
     key.r_powers[0] = one;
-    auto rng = secure_prng();
-    if (poly.degree >= 1) {
-        key.r_powers[1] = random_ge_from_prng(rng, wide_bits);
-    }
-    // Offline shares of r^j let online evaluation recover all powers from one
-    // opened delta, without Horner-style serial multiplications.
-    if (poly.degree >= 2) {
-        const int power_mult_count = poly.degree - 1;
-        std::vector<GroupElement> power_a(power_mult_count,
-                                          GroupElement(0, wide_bits));
-        std::vector<GroupElement> power_b(power_mult_count,
-                                          GroupElement(0, wide_bits));
-        std::vector<GroupElement> power_c(power_mult_count,
-                                          GroupElement(0, wide_bits));
-        beaver_mult_offline(party_id, power_a.data(), power_b.data(),
-                            power_c.data(), peer, power_mult_count);
-        for (int j = 2; j <= poly.degree; j++) {
-            const int idx = j - 2;
-            key.r_powers[j] = beaver_mult_online(
-                party_id, key.r_powers[j - 1], key.r_powers[1],
-                power_a[idx], power_b[idx], power_c[idx], peer);
-        }
+    if (poly.degree == 0) {
+        return key;
     }
 
-    if (poly.degree > 0) {
-        key.MulAList = makeKeyArray<GroupElement>(poly.degree);
-        key.MulBList = makeKeyArray<GroupElement>(poly.degree);
-        key.MulCList = makeKeyArray<GroupElement>(poly.degree);
-        for (int i = 0; i < poly.degree; i++) {
-            key.MulAList[i] = GroupElement(0, wide_bits);
-            key.MulBList[i] = GroupElement(0, wide_bits);
-            key.MulCList[i] = GroupElement(0, wide_bits);
-        }
-        beaver_mult_offline(party_id, key.MulAList.data(), key.MulBList.data(),
-                            key.MulCList.data(), peer, poly.degree);
+    auto rng = secure_prng();
+    key.r_powers[1] = random_ge_from_prng(rng, wide_bits);
+    const int power_count = poly.degree - 1;
+    const int triple_count = power_count + poly.degree;
+    const GroupElement zero(0, wide_bits);
+    std::vector<GroupElement> a(triple_count, zero), b(triple_count, zero);
+    std::vector<GroupElement> c(triple_count, zero);
+    beaver_mult_offline(party_id, a.data(), b.data(), c.data(), peer, triple_count);
+
+    // Offline shares of r^j let online evaluation recover all powers from one
+    // opened delta. Each offline multiplication opens both differences together.
+    for (int power = 2; power <= poly.degree; ++power) {
+        const int index = power - 2;
+        beaverMultOnlineOneRound(party_id, &key.r_powers[power - 1], &key.r_powers[1],
+                                 a.data() + index, b.data() + index, c.data() + index,
+                                 &key.r_powers[power], 1);
     }
+
+    key.MulAList = makeKeyArray<GroupElement>(poly.degree);
+    key.MulBList = makeKeyArray<GroupElement>(poly.degree);
+    key.MulCList = makeKeyArray<GroupElement>(poly.degree);
+    std::copy_n(a.data() + power_count, poly.degree, key.MulAList.data());
+    std::copy_n(b.data() + power_count, poly.degree, key.MulBList.data());
+    std::copy_n(c.data() + power_count, poly.degree, key.MulCList.data());
     return key;
 }
 

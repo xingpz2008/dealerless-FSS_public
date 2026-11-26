@@ -150,3 +150,11 @@ void beaver_mult_online(int party_id, GroupElement* input0, GroupElement* input1
 void B2A(int party_id, u8* x, GroupElement* y, int size, int bw_y, Peer* player);
 
 GroupElement B2A(int party_id, u8 x, int bw_y, Peer* player);
+
+namespace dfss {
+
+// Sample fresh masks with matching arithmetic and MSB-first Boolean shares.
+void sampleRandomMaskShares(int party_id, int bits, GroupElement* masks,
+                            u8* bit_shares, int count, Peer* player);
+
+}  // namespace dfss

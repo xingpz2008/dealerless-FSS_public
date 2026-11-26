@@ -341,34 +341,42 @@ DPFKeyPack keyGeniDPF(int party_id, GroupElement input, bool masked) {
 DPFKeyPack keyGenRandomDPF(int party_id, int Bin, GroupElement beta,
                            GroupElement* random_target_share,
                            DPFOptions options) {
-    if (random_target_share == nullptr) {
-        throw std::invalid_argument("keyGenRandomDPF requires output target");
+    if (random_target_share == nullptr || Bin < 0 || Bin > 64 || beta.bitsize <= 0 ||
+        (!options.correlated && options.earlyTerminationSuffixBits != -1)) {
+        throw std::invalid_argument("keyGenRandomDPF invalid target or options");
     }
-    auto rng = secure_prng();
-    *random_target_share = random_ge_from_prng(rng, Bin);
     options.masked = false;
-    return keyGenDPF(party_id, *random_target_share, beta, options);
+    if (Bin == 0) {
+        *random_target_share = GroupElement(0, 0);
+        return keyGenDPF(party_id, *random_target_share, beta, options);
+    }
+    std::vector<BooleanElement> bits(Bin);
+    sampleRandomMaskShares(party_id, Bin, random_target_share, bits.data(), 1, peer);
+    auto key = keyGenDPF(party_id, Bin, bits.data(), beta, options);
+    key.random_mask = std::make_shared<GroupElement>(0, Bin);
+    return key;
 }
 
 DPFKeyPack keyGenRandomiDPF(int party_id, int Bin,
                             const GroupElement* beta_per_level,
                             GroupElement* random_target_share) {
-    if (random_target_share == nullptr) {
-        throw std::invalid_argument("keyGenRandomiDPF requires output target");
+    if (random_target_share == nullptr || beta_per_level == nullptr || Bin < 0 || Bin > 64) {
+        throw std::invalid_argument("keyGenRandomiDPF invalid target or payload");
     }
-    auto rng = secure_prng();
-    *random_target_share = random_ge_from_prng(rng, Bin);
-    return keyGeniDPF(party_id, *random_target_share, beta_per_level, false);
+    std::vector<BooleanElement> bits(Bin);
+    sampleRandomMaskShares(party_id, Bin, random_target_share, bits.data(), 1, peer);
+    return ::dfss::keyGeniDPF(party_id, Bin, beta_per_level[0].bitsize, bits.data(),
+                              beta_per_level);
 }
 
 DPFKeyPack keyGenRandomiDPF(int party_id, int Bin,
                             GroupElement* random_target_share) {
-    if (random_target_share == nullptr) {
-        throw std::invalid_argument("keyGenRandomiDPF requires output target");
+    if (random_target_share == nullptr || Bin < 0 || Bin > 64) {
+        throw std::invalid_argument("keyGenRandomiDPF invalid output target");
     }
-    auto rng = secure_prng();
-    *random_target_share = random_ge_from_prng(rng, Bin);
-    return keyGeniDPF(party_id, *random_target_share, false);
+    std::vector<BooleanElement> bits(Bin);
+    sampleRandomMaskShares(party_id, Bin, random_target_share, bits.data(), 1, peer);
+    return ::dfss::keyGeniDPFBit(party_id, Bin, bits.data());
 }
 
 }  // namespace dfss::wrapper

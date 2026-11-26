@@ -460,8 +460,7 @@ void bitBlockMultiply(int party_id, const u8* bit_share,
         f[i] = block_share[i] ^ b[i];
     }
 
-    reconstruct(size, e.data());
-    reconstruct(size, f.data());
+    reconstruct(size, f.data(), e.data(), size);
 
     for (int i = 0; i < size; i++) {
         output[i] = c[i] ^ select_block(e[i], b[i]) ^
@@ -544,8 +543,7 @@ void consumeDpfBitBlockMulMaterial(int party_id,
         theta[i] = block_share[i] ^ material.b[idx];
     }
 
-    reconstruct(size, phi.data());
-    reconstruct(size, theta.data());
+    reconstruct(size, theta.data(), phi.data(), size);
 
     for (int i = 0; i < size; i++) {
         const int idx = material.cursor + i;
@@ -1268,3 +1266,33 @@ GroupElement B2A(int party_id, u8 x, int bw_y, Peer* player) {
     B2A(party_id, &x, &y, 1, bw_y, player);
     return y;
 }
+
+namespace dfss {
+
+void sampleRandomMaskShares(int party_id, int bits, GroupElement* masks,
+                            u8* bit_shares, int count, Peer* player) {
+    if ((party_id != SERVER && party_id != CLIENT) || bits < 0 || bits > 64 ||
+        count <= 0 || count > std::numeric_limits<int>::max() / std::max(1, bits)) {
+        throw std::invalid_argument("sampleRandomMaskShares invalid dimensions");
+    }
+    if (bits == 0) {
+        std::fill_n(masks, count, GroupElement(0, bits));
+        return;
+    }
+    const int size = count * bits;
+    auto rng = secure_prng();
+    for (int i = 0; i < size; ++i) {
+        bit_shares[i] = rng.get<u8>() & 1;
+    }
+    std::vector<GroupElement> arithmetic_bits(size, GroupElement(0, bits));
+    B2A(party_id, bit_shares, arithmetic_bits.data(), size, bits, player);
+    for (int i = 0; i < count; ++i) {
+        GroupElement mask(0, bits);
+        for (int bit = 0; bit < bits; ++bit) {
+            mask = mask * uint64_t(2) + arithmetic_bits[i * bits + bit];
+        }
+        masks[i] = mask;
+    }
+}
+
+}  // namespace dfss
