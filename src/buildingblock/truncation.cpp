@@ -1,6 +1,8 @@
 #include "buildingblock/truncation.h"
 
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include "buildingblock/comparison.h"
 #include "buildingblock/mic.h"
@@ -49,6 +51,21 @@ SignedTruncateKeyPack signedTruncateOffline(int party_id, int l, int s) {
     GroupElement one((uint64_t)(party_id - 2), key.Bout);
     key.CarryKey = comparisonOffline(party_id, s + 1, key.Bout, one);
     return key;
+}
+
+void signedTruncateOfflineBatch(int party_id, int l, int s,
+                                SignedTruncateKeyPack* keys, int count) {
+    if (l <= 0 || s <= 0 || s >= l || count <= 0) {
+        throw std::invalid_argument("signedTruncateOfflineBatch invalid parameters");
+    }
+    const int output_bits = l - s;
+    const GroupElement one(static_cast<uint64_t>(party_id - 2), output_bits);
+    std::vector<ComparisonKeyPack> carry_keys(count);
+    comparisonOfflineBatch(party_id, s + 1, output_bits, one,
+                           carry_keys.data(), count);
+    for (int i = 0; i < count; ++i) {
+        keys[i] = {s, output_bits, s, std::move(carry_keys[i])};
+    }
 }
 
 GroupElement signedTruncate(int party_id, GroupElement input, int s,

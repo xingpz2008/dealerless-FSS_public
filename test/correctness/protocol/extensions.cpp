@@ -536,6 +536,23 @@ void check_mic_poly_eval_data(ResultLog& log,
     }
 }
 
+void check_mic_poly_eval_batch(ResultLog& log,
+                               const PublicPiecewisePolyData& poly,
+                               const std::vector<uint64_t>& inputs,
+                               const std::string& label) {
+    std::vector<MICPolyEvalKeyPack> keys(inputs.size());
+    dfss::micPolyEvalOfflineBatch(
+        party, poly, keys.data(), static_cast<int>(keys.size()));
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto input = inputs[i];
+        const auto share = split_share(input, poly.Bin, input + 43);
+        const auto output = dfss::micPolyEval(party, share, poly, keys[i]);
+        log.check_scalar(label + " input " + std::to_string(input),
+                         output, expected_piecewise_poly_fixed(input, poly));
+        freeMICPolyEvalKeyPack(keys[i]);
+    }
+}
+
 void check_mic_poly_eval_accuracy_csv(ResultLog& log,
                                       const PublicPiecewisePolyData& poly,
                                       const std::string& inputs_path,
@@ -592,6 +609,17 @@ void check_mic_poly_eval(ResultLog& log) {
 
     const std::vector<uint64_t> inputs = {0, 8, 24, 36, 60};
     check_mic_poly_eval_data(log, poly, inputs, "MIC PolyEval fixed");
+    check_mic_poly_eval_batch(log, poly, inputs, "MIC PolyEval batch quadratic");
+    check_mic_poly_eval_batch(log, poly, {60}, "MIC PolyEval batch single key");
+
+    const auto cubic_coeff = [](int segment, int power) -> uint64_t {
+        const int64_t values[] = {1, -2, 3, -1};
+        const int64_t value = segment == 0 ? values[power] : -values[power];
+        return twos_from_signed(value, poly_bin);
+    };
+    const auto cubic_poly = generatePublicPiecewisePolynomial(
+        poly_bin, poly_bin, 0, 3, breakpoints, cubic_coeff);
+    check_mic_poly_eval_batch(log, cubic_poly, inputs, "MIC PolyEval batch same-ring cubic");
 
     const auto constant_coeff = [](int segment, int) -> uint64_t {
         const int64_t values[] = {16, -8};
@@ -602,6 +630,8 @@ void check_mic_poly_eval(ResultLog& log) {
     const std::vector<uint64_t> constant_inputs = {0, 31, 32, 63};
     check_mic_poly_eval_data(log, constant_poly, constant_inputs,
                              "MIC PolyEval piecewise constant");
+    check_mic_poly_eval_batch(log, constant_poly, constant_inputs,
+                             "MIC PolyEval batch piecewise constant");
 
     const char* external_path = std::getenv("DFSS_PUBLIC_POLY_PATH");
     const char* accuracy_inputs_path =

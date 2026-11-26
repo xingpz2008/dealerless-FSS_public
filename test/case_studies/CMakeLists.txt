@@ -10,3 +10,11 @@ endif()
 add_executable(PROXIMITY_BENCH proximity.cpp ../benchmark/helper/common.cpp)
 target_include_directories(PROXIMITY_BENCH PRIVATE ../benchmark/helper)
 target_link_libraries(PROXIMITY_BENCH PRIVATE dfss dfss_legacy)
+
+add_executable(HAVERSINE_BENCH haversine.cpp ../benchmark/helper/common.cpp)
+target_include_directories(HAVERSINE_BENCH PRIVATE ../benchmark/helper)
+target_link_libraries(HAVERSINE_BENCH PRIVATE dfss dfss_legacy)
+
+add_executable(BIOMETRIC_BENCH biometric.cpp ../benchmark/helper/common.cpp)
+target_include_directories(BIOMETRIC_BENCH PRIVATE ../benchmark/helper)
+target_link_libraries(BIOMETRIC_BENCH PRIVATE dfss dfss_legacy)

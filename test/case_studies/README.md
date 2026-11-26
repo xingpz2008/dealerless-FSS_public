@@ -28,6 +28,56 @@ build/src/legacy/benchmark/case_studies/LEGACY_BIOMETRIC_BENCH r=2
 build/src/legacy/benchmark/case_studies/LEGACY_BIOMETRIC_BENCH r=3
 ```
 
+## dFSS Haversine and biometric evaluation
+
+Configure the case-study directory and build the two drivers.
+
+```bash
+cmake -S test/case_studies -B build/case_studies -DCMAKE_BUILD_TYPE=Release
+cmake --build build/case_studies --target HAVERSINE_BENCH BIOMETRIC_BENCH --parallel
+```
+
+The Haversine driver uses two sine-squared evaluations and two fixed-point
+multiplications. Each party computes the cosine of its own latitude locally.
+Use `l=1` for LUT, `l=0` for Spline, or `l=2` for the legacy LUT baseline.
+Without `t=`, both parties use the
+same deterministic public fixtures and A checks the secure output against
+the corresponding fixed-point calculation. To use private coordinate files,
+pass `t=` on both sides. Each row contains two integer coordinate codes in
+`[0, 2^(s-1)]`. A can save the resulting delta codes with `o=`.
+
+```bash
+OMP_NUM_THREADS=1 build/case_studies/HAVERSINE_BENCH r=2 p=32200 i=16 s=9 l=1 n=8
+OMP_NUM_THREADS=1 build/case_studies/HAVERSINE_BENCH r=3 p=32200 i=16 s=9 l=1 n=8
+```
+
+The biometric driver evaluates four `tan(pi*x)` terms and sums them with the
+public weights 1, 2, 3, and 4 in the order `x_A, x_B, y_A, y_B`. Each party
+supplies its raw integer `x y` features in `[0, 2^s/16]` and A writes the
+fixed-point result. Use `method=lut`, `method=spline`, or `method=legacy-lut`
+on both sides.
+
+```bash
+printf '0 32\n2 2\n' > build/biometric-a.txt
+printf '32 0\n2 2\n' > build/biometric-b.txt
+OMP_NUM_THREADS=1 build/case_studies/BIOMETRIC_BENCH r=2 p=32400 i=build/biometric-a.txt o=build/biometric-scores.csv b=16 s=9 n=2 method=lut
+OMP_NUM_THREADS=1 build/case_studies/BIOMETRIC_BENCH r=3 p=32400 i=build/biometric-b.txt b=16 s=9 n=2 method=lut
+```
+
+Both drivers support `(8,5)`, `(16,9)`, and `(18,9)`. Start A before B.
+The phase counters separate preprocessing, evaluation, and output to A.
+Sum both parties' `direct_bytes_received` and `sci_bytes_sent` to obtain
+the total communication per phase.
+
+The legacy LUT modes use the same inputs, outputs, public tables, and weights
+as the corresponding dFSS LUT modes. They use the legacy DPF-based public
+lookup and, for Haversine, legacy truncation. These modes measure the legacy
+primitives on the current workloads. The historical trigonometric drivers
+have their own commands above.
+
+Use the archived baseline builds and results for paper comparisons. The current
+C++ binaries link the current communication layer for local development.
+
 ## Multi-level proximity screening
 
 Build from the repository root with CMake.

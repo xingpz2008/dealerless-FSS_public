@@ -3,6 +3,8 @@
 #include <cassert>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "buildingblock/mic.h"
 #include "mpc/api.h"
@@ -49,6 +51,19 @@ ComparisonKeyPack comparisonOffline(int party_id, int Bin, int Bout,
     key.threshold = openPublicThreshold(threshold_share);
     validateThreshold(Bin, key.threshold, "comparisonOffline");
     return key;
+}
+
+void comparisonOfflineBatch(int party_id, int Bin, int Bout,
+                            GroupElement payload, ComparisonKeyPack* keys,
+                            int count) {
+    if (count <= 0) {
+        throw std::invalid_argument("comparisonOfflineBatch requires a positive count");
+    }
+    std::vector<MICKeyPack> mic_keys(count);
+    micOfflineBatch(party_id, Bin, Bout, payload, mic_keys.data(), count);
+    for (int i = 0; i < count; ++i) {
+        keys[i] = {Bin, Bout, 0, std::move(mic_keys[i])};
+    }
 }
 
 ComparisonBitKeyPack comparisonBitOffline(int party_id, int Bin) {

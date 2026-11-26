@@ -10,6 +10,9 @@ ComparisonKeyPack comparisonOffline(int party_id, int Bin, int Bout,
 ComparisonKeyPack comparisonOffline(int party_id, int Bin, int Bout,
                                     GroupElement threshold_share,
                                     GroupElement payload);
+void comparisonOfflineBatch(int party_id, int Bin, int Bout,
+                            GroupElement payload, ComparisonKeyPack* keys,
+                            int count);
 
 ComparisonBitKeyPack comparisonBitOffline(int party_id, int Bin);
 ComparisonBitKeyPack comparisonBitOffline(int party_id, int Bin,

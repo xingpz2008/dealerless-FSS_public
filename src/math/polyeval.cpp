@@ -377,6 +377,96 @@ MICPolyEvalKeyPack micPolyEvalOffline(
     return key;
 }
 
+void micPolyEvalOfflineBatch(int party_id, const PublicPiecewisePolyData& poly,
+                             MICPolyEvalKeyPack* keys, int count) {
+    if (count == 1) {
+        keys[0] = micPolyEvalOffline(party_id, poly);
+        return;
+    }
+    const int64_t truncation = int64_t(poly.degree) * poly.scale;
+    const int64_t wide_bits = poly.Bout + truncation;
+    const int segment_count = static_cast<int>(poly.breakpoints.size()) - 1;
+    const int64_t triples_per_input = poly.degree > 0 ? 2LL * poly.degree - 1 : 0;
+    if (count <= 0 || poly.Bin <= 0 || poly.Bin >= 31 || poly.Bout <= 0 ||
+        poly.scale < 0 || poly.degree < 0 || segment_count <= 0 ||
+        wide_bits < poly.Bin || wide_bits > 63 || truncation >= 31 ||
+        triples_per_input * count > std::numeric_limits<int>::max() / 2) {
+        throw std::invalid_argument("micPolyEvalOfflineBatch invalid parameters");
+    }
+
+    const int ring_bits = static_cast<int>(wide_bits);
+    const GroupElement one(static_cast<uint64_t>(party_id - SERVER), ring_bits);
+    const GroupElement zero(0, ring_bits);
+    {
+        std::vector<MICKeyPack> mic_keys(count);
+        micOfflineBatch(party_id, poly.Bin, ring_bits, one, mic_keys.data(), count);
+        for (int i = 0; i < count; ++i) {
+            keys[i] = {};
+            keys[i].Bin = poly.Bin;
+            keys[i].Bout = poly.Bout;
+            keys[i].wide_bits = ring_bits;
+            keys[i].scale = poly.scale;
+            keys[i].degree = poly.degree;
+            keys[i].segment_count = segment_count;
+            keys[i].MICKey = std::move(mic_keys[i]);
+        }
+    }
+    if (poly.degree == 0) {
+        return;
+    }
+    if (ring_bits != poly.Bin) {
+        std::vector<SignedRingExtensionKeyPack> extension_keys(count);
+        signedRingExtendOfflineBatch(party_id, poly.Bin, ring_bits,
+                                     extension_keys.data(), count);
+        for (int i = 0; i < count; ++i) {
+            keys[i].ExtKey = std::move(extension_keys[i]);
+        }
+    }
+    if (truncation > 0) {
+        std::vector<SignedTruncateKeyPack> truncation_keys(count);
+        signedTruncateOfflineBatch(party_id, ring_bits, truncation,
+                                    truncation_keys.data(), count);
+        for (int i = 0; i < count; ++i) {
+            keys[i].TruncKey = std::move(truncation_keys[i]);
+        }
+    }
+
+    const int triple_count = static_cast<int>(triples_per_input * count);
+    std::vector<GroupElement> a(triple_count, zero), b(triple_count, zero);
+    std::vector<GroupElement> c(triple_count, zero);
+    beaver_mult_offline(party_id, a.data(), b.data(), c.data(), peer, triple_count);
+    auto rng = secure_prng();
+    std::vector<GroupElement> masks(count);
+    for (int i = 0; i < count; ++i) {
+        masks[i] = random_ge_from_prng(rng, ring_bits);
+        auto& key = keys[i];
+        key.r_powers = makeKeyArray<GroupElement>(poly.degree + 1);
+        key.r_powers[0] = one;
+        key.r_powers[1] = masks[i];
+        key.MulAList = makeKeyArray<GroupElement>(poly.degree);
+        key.MulBList = makeKeyArray<GroupElement>(poly.degree);
+        key.MulCList = makeKeyArray<GroupElement>(poly.degree);
+        const int eval_offset = (poly.degree - 1) * count + i * poly.degree;
+        std::copy_n(a.data() + eval_offset, poly.degree, key.MulAList.get());
+        std::copy_n(b.data() + eval_offset, poly.degree, key.MulBList.get());
+        std::copy_n(c.data() + eval_offset, poly.degree, key.MulCList.get());
+    }
+
+    // All masks at a given power are independent and use one opening.
+    std::vector<GroupElement> previous = masks;
+    std::vector<GroupElement> next(count);
+    for (int power = 2; power <= poly.degree; ++power) {
+        const int offset = (power - 2) * count;
+        beaverMultOnlineOneRound(party_id, previous.data(), masks.data(),
+                                 a.data() + offset, b.data() + offset,
+                                 c.data() + offset, next.data(), count);
+        for (int i = 0; i < count; ++i) {
+            keys[i].r_powers[power] = next[i];
+        }
+        previous.swap(next);
+    }
+}
+
 GroupElement micPolyEval(int party_id, GroupElement input,
                          const PublicPiecewisePolyData& poly,
                          const MICPolyEvalKeyPack& key) {

@@ -1,6 +1,8 @@
 #include "buildingblock/ring_extension.h"
 
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include "buildingblock/comparison.h"
 #include "buildingblock/mic.h"
@@ -22,6 +24,24 @@ SignedRingExtensionKeyPack signedRingExtendOffline(int party_id,
         comparisonOffline(party_id, input_bits + 1, output_bits, one);
     key.SignKey = comparisonOffline(party_id, input_bits, output_bits, one);
     return key;
+}
+
+void signedRingExtendOfflineBatch(int party_id, int input_bits, int output_bits,
+                                  SignedRingExtensionKeyPack* keys, int count) {
+    if (input_bits <= 0 || output_bits < input_bits || input_bits >= 31 ||
+        count <= 0) {
+        throw std::invalid_argument("signedRingExtendOfflineBatch invalid parameters");
+    }
+    const GroupElement one(static_cast<uint64_t>(party_id - 2), output_bits);
+    std::vector<ComparisonKeyPack> carry_keys(count), sign_keys(count);
+    comparisonOfflineBatch(party_id, input_bits + 1, output_bits, one,
+                           carry_keys.data(), count);
+    comparisonOfflineBatch(party_id, input_bits, output_bits, one,
+                           sign_keys.data(), count);
+    for (int i = 0; i < count; ++i) {
+        keys[i] = {input_bits, output_bits, std::move(carry_keys[i]),
+                   std::move(sign_keys[i])};
+    }
 }
 
 GroupElement signedRingExtend(int party_id, GroupElement input,
