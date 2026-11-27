@@ -184,13 +184,10 @@ FixedMultiplication prepareLegacyMultiply(int bits, int scale) {
     return key;
 }
 
-GroupElement multiplyFixed(GroupElement lhs, GroupElement rhs, int scale,
-                           const FixedMultiplication& key, bool legacy) {
+GroupElement multiplyLegacyFixed(GroupElement lhs, GroupElement rhs, int scale,
+                                 const FixedMultiplication& key) {
     const auto product = beaver_mult_online(party, lhs, rhs, key.a, key.b, key.c, peer);
-    if (legacy) {
-        return dfss::legacy::truncate(party, product, scale, key.legacyTruncation);
-    }
-    return dfss::signedTruncate(party, product, scale, key.truncation);
+    return dfss::legacy::truncate(party, product, scale, key.legacyTruncation);
 }
 
 struct CaseKeys {
@@ -209,6 +206,24 @@ void prepareMultiplications(int bits, int scale, CaseKeys* keys, int count,
     for (int i = 0; i < count; ++i) {
         keys[i].*product = {a[i], b[i], c[i], std::move(truncations[i]), {}};
     }
+}
+
+void multiplyFixedBatch(const GroupElement* lhs, const GroupElement* rhs,
+                        int scale, const CaseKeys* keys, int count,
+                        FixedMultiplication CaseKeys::*member, GroupElement* outputs) {
+    std::vector<GroupElement> a(count), b(count), c(count), products(count);
+    std::vector<SignedTruncateKeyPack> truncations(count);
+    for (int i = 0; i < count; ++i) {
+        const auto& key = keys[i].*member;
+        a[i] = key.a;
+        b[i] = key.b;
+        c[i] = key.c;
+        truncations[i] = key.truncation;
+    }
+    beaverMultOnlineOneRound(party, lhs, rhs, a.data(), b.data(), c.data(),
+                             products.data(), count);
+    dfss::signedTruncateBatch(party, products.data(), scale, truncations.data(),
+                             outputs, count);
 }
 
 int64_t clearSineSquared(int difference, int bits, const PublicLUTData& lut,
@@ -366,54 +381,69 @@ int main(int argc, char** argv) {
 
         const int sign = party == SERVER ? 1 : -1;
         std::vector<GroupElement> delta(count, GroupElement(0, bits));
-        std::vector<GroupElement> lutSquares(lutKeys.size());
         const Metric online = measure([&] {
-            if (!lutKeys.empty()) {
-                for (int start = 0; start < count;) {
-                    const int size = std::min(batch, count - start);
-                    const size_t offset = 2 * static_cast<size_t>(start);
-                    std::vector<GroupElement> differences(2 * size);
-                    for (int i = 0; i < size; ++i) {
-                        differences[2 * i] = GroupElement(sign * points[start + i].x, bits);
-                        differences[2 * i + 1] = GroupElement(sign * points[start + i].y, bits);
-                    }
-                    dfss::publicLutBatch(party, differences.data(), 2 * size, lut,
-                                         lutKeys.data() + offset, lutSquares.data() + offset);
-                    start += size;
-                }
-            }
-            for (int row = 0; row < count; ++row) {
-                const auto& point = points[row];
-                const auto& key = keys[row];
-                const std::array<GroupElement, 2> differences = {
-                    GroupElement(sign * point.x, bits), GroupElement(sign * point.y, bits),
-                };
-                std::array<GroupElement, 2> sineSquares;
-                if (legacy) {
+            const GroupElement zero(0, cosineBits);
+            if (legacy) {
+                for (int row = 0; row < count; ++row) {
+                    const auto& point = points[row];
+                    const auto& key = keys[row];
+                    const std::array<GroupElement, 2> differences = {
+                        GroupElement(sign * point.x, bits), GroupElement(sign * point.y, bits),
+                    };
+                    std::array<GroupElement, 2> sineSquares;
                     for (size_t axis = 0; axis < differences.size(); ++axis) {
                         sineSquares[axis] = dfss::legacy::publicLut(
                             party, differences[axis], lut.values.data(), nullptr,
                             static_cast<int>(lut.values.size()), lut.Bout, key.legacyLut[axis]);
                     }
-                } else if (useLut) {
-                    const size_t offset = 2 * static_cast<size_t>(row);
-                    std::copy_n(lutSquares.data() + offset, 2, sineSquares.data());
-                } else {
-                    const size_t offset = 2 * static_cast<size_t>(row);
-                    for (size_t axis = 0; axis < differences.size(); ++axis) {
-                        sineSquares[axis] = dfss::micPolyEval(
-                            party, differences[axis], spline, splineKeys[offset + axis]);
-                    }
+                    const GroupElement localCosine(fixedCosine(point.x, unit), cosineBits);
+                    const auto cosA = party == SERVER ? localCosine : zero;
+                    const auto cosB = party == CLIENT ? localCosine : zero;
+                    const auto cosineProduct = multiplyLegacyFixed(
+                        cosA, cosB, scale, key.cosineProduct);
+                    delta[row] = GroupElement(sineSquares[0].value, bits) +
+                        multiplyLegacyFixed(cosineProduct, sineSquares[1], scale,
+                                             key.weightedSine);
                 }
-                const GroupElement zero(0, cosineBits);
-                const GroupElement localCosine(fixedCosine(point.x, unit), cosineBits);
-                const auto cosA = party == SERVER ? localCosine : zero;
-                const auto cosB = party == CLIENT ? localCosine : zero;
-                const auto cosineProduct = multiplyFixed(
-                    cosA, cosB, scale, key.cosineProduct, legacy);
-                delta[row] = GroupElement(sineSquares[0].value, bits) +
-                    multiplyFixed(cosineProduct, sineSquares[1], scale,
-                                  key.weightedSine, legacy);
+                return;
+            }
+
+            for (int start = 0; start < count;) {
+                const int size = std::min(batch, count - start);
+                const size_t offset = 2 * static_cast<size_t>(start);
+                std::vector<GroupElement> differences(2 * size), sineSquares(2 * size);
+                std::vector<GroupElement> cosA(size), cosB(size);
+                for (int i = 0; i < size; ++i) {
+                    const auto& point = points[start + i];
+                    differences[2 * i] = GroupElement(sign * point.x, bits);
+                    differences[2 * i + 1] = GroupElement(sign * point.y, bits);
+                    const GroupElement localCosine(fixedCosine(point.x, unit), cosineBits);
+                    cosA[i] = party == SERVER ? localCosine : zero;
+                    cosB[i] = party == CLIENT ? localCosine : zero;
+                }
+                if (useLut) {
+                    dfss::publicLutBatch(party, differences.data(), 2 * size, lut,
+                                         lutKeys.data() + offset, sineSquares.data());
+                } else {
+                    dfss::micPolyEvalBatch(party, differences.data(), spline,
+                                           splineKeys.data() + offset, sineSquares.data(),
+                                           2 * size);
+                }
+
+                std::vector<GroupElement> cosineProducts(size), longitudeSines(size);
+                multiplyFixedBatch(cosA.data(), cosB.data(), scale, keys.data() + start,
+                                   size, &CaseKeys::cosineProduct, cosineProducts.data());
+                for (int i = 0; i < size; ++i) {
+                    longitudeSines[i] = sineSquares[2 * i + 1];
+                }
+                multiplyFixedBatch(cosineProducts.data(), longitudeSines.data(), scale,
+                                   keys.data() + start, size, &CaseKeys::weightedSine,
+                                   delta.data() + start);
+                for (int i = 0; i < size; ++i) {
+                    delta[start + i] = delta[start + i] +
+                                       GroupElement(sineSquares[2 * i].value, bits);
+                }
+                start += size;
             }
         });
 

@@ -75,36 +75,6 @@ GroupElement prescalePublicCoefficient(GroupElement coefficient,
     return GroupElement(static_cast<uint64_t>(shifted), wide_bits);
 }
 
-void beaverMultOnlineOneRound(int party_id, const GroupElement* input0,
-                              const GroupElement* input1,
-                              const GroupElement* a,
-                              const GroupElement* b,
-                              const GroupElement* c,
-                              GroupElement* output, int size) {
-    if (size <= 0) {
-        return;
-    }
-    const int bitsize = input0[0].bitsize;
-    std::vector<GroupElement> opened(2 * size, GroupElement(0, bitsize));
-    for (int i = 0; i < size; i++) {
-        if (input0[i].bitsize != bitsize || input1[i].bitsize != bitsize ||
-            a[i].bitsize != bitsize || b[i].bitsize != bitsize ||
-            c[i].bitsize != bitsize) {
-            throw std::invalid_argument(
-                "one-round Beaver multiplication requires one ring size");
-        }
-        opened[i] = input0[i] - a[i];
-        opened[size + i] = input1[i] - b[i];
-    }
-    reconstruct(2 * size, opened.data(), bitsize);
-    for (int i = 0; i < size; i++) {
-        const GroupElement& alpha = opened[i];
-        const GroupElement& beta = opened[size + i];
-        output[i] = c[i] + b[i] * alpha + a[i] * beta +
-                    alpha * beta * static_cast<uint64_t>(party_id - SERVER);
-    }
-}
-
 void validateMicPolyEvalShape(const PublicPiecewisePolyData& poly,
                               const MICPolyEvalKeyPack& key) {
     if (poly.Bin != key.Bin || poly.Bout != key.Bout ||
@@ -470,11 +440,30 @@ void micPolyEvalOfflineBatch(int party_id, const PublicPiecewisePolyData& poly,
 GroupElement micPolyEval(int party_id, GroupElement input,
                          const PublicPiecewisePolyData& poly,
                          const MICPolyEvalKeyPack& key) {
-    validateMicPolyEvalShape(poly, key);
+    GroupElement output;
+    micPolyEvalBatch(party_id, &input, poly, &key, &output, 1);
+    return output;
+}
 
-    std::vector<PublicInterval> intervals(key.segment_count);
-    const uint64_t domain = uint64_t(1) << poly.Bin;
-    for (int m = 0; m < key.segment_count; m++) {
+void micPolyEvalBatch(int party_id, const GroupElement* inputs,
+                     const PublicPiecewisePolyData& poly,
+                     const MICPolyEvalKeyPack* keys, GroupElement* outputs,
+                     int count) {
+    if (count <= 0 || count > std::numeric_limits<int>::max() / 3 ||
+        poly.degree < 0 ||
+        int64_t(count) * poly.degree > std::numeric_limits<int>::max() / 2) {
+        throw std::invalid_argument("MIC PolyEval invalid batch size or degree");
+    }
+
+    const auto& first = keys[0];
+    validateMicPolyEvalShape(poly, first);
+    const int input_bits = poly.Bin;
+    const int wide_bits = first.wide_bits;
+    const int degree = poly.degree;
+    const int segments = first.segment_count;
+    const uint64_t domain = uint64_t(1) << input_bits;
+    std::vector<PublicInterval> intervals(segments);
+    for (int m = 0; m < segments; ++m) {
         intervals[m] = {poly.breakpoints[m], poly.breakpoints[m + 1]};
         if (intervals[m].left >= intervals[m].right ||
             intervals[m].right > domain) {
@@ -482,132 +471,124 @@ GroupElement micPolyEval(int party_id, GroupElement input,
         }
     }
 
-    std::vector<GroupElement> segment_indicators(key.segment_count);
-    if (key.degree == 0) {
-        mic(party_id, input, intervals.data(), key.segment_count,
-            segment_indicators.data(), key.MICKey);
-        GroupElement selected_constant(0, key.wide_bits);
-        for (int m = 0; m < key.segment_count; m++) {
-            const GroupElement raw_coeff =
-                poly.coefficients[static_cast<size_t>(m)];
-            const GroupElement coeff = prescalePublicCoefficient(
-                raw_coeff, poly.Bout, key.wide_bits, 0);
-            selected_constant =
-                selected_constant + coeff * segment_indicators[m];
+    const bool extend = degree > 0 && wide_bits != input_bits;
+    const int offsets_per_input = extend ? 3 : 1;
+    const int offset_bits = input_bits + extend;
+    std::vector<GroupElement> offsets(count * offsets_per_input);
+    for (int i = 0; i < count; ++i) {
+        const auto& key = keys[i];
+        const auto input = inputs[i];
+        validateMicPolyEvalShape(poly, key);
+        if (input.bitsize != input_bits || key.wide_bits != wide_bits) {
+            throw std::invalid_argument("MIC PolyEval input or key ring mismatch");
         }
-        return GroupElement(selected_constant.value, key.Bout);
-    }
-
-    GroupElement x = input;
-    if (key.wide_bits == input.bitsize) {
-        mic(party_id, input, intervals.data(), key.segment_count,
-            segment_indicators.data(), key.MICKey);
-    } else {
-        const int open_bits = input.bitsize + 1;
-        GroupElement lifted_input(input.value, open_bits);
-        GroupElement opened_deltas[3] = {
-            GroupElement((input - key.MICKey.rho_share).value, open_bits),
-            GroupElement(
-                (lifted_input - key.ExtKey.CarryKey.MICKey.rho_share).value,
-                open_bits),
-            GroupElement((input - key.ExtKey.SignKey.MICKey.rho_share).value,
-                         open_bits),
-        };
-        // MIC selection and signed extension need independent public offsets;
-        // opening them together keeps this stage to one online round.
-        reconstruct(3, opened_deltas, open_bits);
-
-        micWithDeltaValue(party_id, opened_deltas[0].value, intervals.data(),
-                          key.segment_count, segment_indicators.data(),
-                          key.MICKey);
-
-        const uint64_t input_domain = uint64_t(1) << input.bitsize;
-        const uint64_t signed_threshold = uint64_t(1)
-                                          << (input.bitsize - 1);
-        const PublicInterval carry_interval[1] = {{0, input_domain}};
-        const PublicInterval sign_interval[1] = {{0, signed_threshold}};
-        GroupElement is_below_lift_modulus(0, key.wide_bits);
-        GroupElement is_nonnegative(0, key.wide_bits);
-        micWithDeltaValue(party_id, opened_deltas[1].value, carry_interval, 1,
-                          &is_below_lift_modulus,
-                          key.ExtKey.CarryKey.MICKey);
-        micWithDeltaValue(party_id, opened_deltas[2].value, sign_interval, 1,
-                          &is_nonnegative, key.ExtKey.SignKey.MICKey);
-
-        GroupElement one(static_cast<uint64_t>(party_id - SERVER),
-                         key.wide_bits);
-        GroupElement carry = one - is_below_lift_modulus;
-        GroupElement unsigned_extended =
-            GroupElement(input.value, key.wide_bits) - carry * input_domain;
-        GroupElement sign = one - is_nonnegative;
-        x = unsigned_extended - sign * input_domain;
-    }
-
-    GroupElement delta_share = x;
-    if (key.degree >= 1) {
-        delta_share = x + key.r_powers[1];
-    }
-    reconstruct(&delta_share);
-    const uint64_t delta = delta_share.value;
-
-    std::vector<GroupElement> selected_coefficients(
-        key.degree + 1, GroupElement(0, key.wide_bits));
-    for (int m = 0; m < key.segment_count; m++) {
-        for (int i = 0; i <= key.degree; i++) {
-            const GroupElement raw_coeff =
-                poly.coefficients[static_cast<size_t>(m * (key.degree + 1) + i)];
-            const GroupElement coeff = prescalePublicCoefficient(
-                raw_coeff, poly.Bout, key.wide_bits,
-                (key.degree - i) * key.scale);
-            selected_coefficients[i] =
-                selected_coefficients[i] + coeff * segment_indicators[m];
+        const int j = i * offsets_per_input;
+        offsets[j] = GroupElement((input - key.MICKey.rho_share).value, offset_bits);
+        if (extend) {
+            offsets[j + 1] = GroupElement(input.value, offset_bits) -
+                             key.ExtKey.CarryKey.MICKey.rho_share;
+            offsets[j + 2] = GroupElement(
+                (input - key.ExtKey.SignKey.MICKey.rho_share).value, offset_bits);
         }
     }
 
-    std::vector<GroupElement> powers(
-        key.degree + 1, GroupElement(0, key.wide_bits));
-    powers[0] = GroupElement(static_cast<uint64_t>(party_id - SERVER),
-                             key.wide_bits);
-    for (int i = 1; i <= key.degree; i++) {
-        GroupElement power_share(0, key.wide_bits);
-        for (int j = 0; j <= i; j++) {
-            const uint64_t binom = binomialCoefficient(i, j);
-            const GroupElement delta_power =
-                publicPower(delta, i - j, key.wide_bits);
-            GroupElement term =
-                key.r_powers[j] * binom * delta_power.value;
-            if (j % 2 == 1) {
-                term = -term;
+    // The segment and extension masks for all inputs are opened together.
+    reconstruct(static_cast<int>(offsets.size()), offsets.data(), offset_bits);
+    const GroupElement zero(0, wide_bits);
+    const GroupElement one(static_cast<uint64_t>(party_id - SERVER), wide_bits);
+    std::vector<GroupElement> coefficients(
+        static_cast<size_t>(count) * (degree + 1), zero);
+    std::vector<GroupElement> indicators(segments);
+    std::vector<GroupElement> deltas(degree > 0 ? count : 0);
+    const PublicInterval carry_interval = {0, domain};
+    const PublicInterval sign_interval = {0, domain / 2};
+    for (int i = 0; i < count; ++i) {
+        const auto& key = keys[i];
+        const int j = i * offsets_per_input;
+        micWithDeltaValue(party_id, offsets[j].value, intervals.data(),
+                          segments, indicators.data(), key.MICKey);
+        if (degree > 0) {
+            GroupElement x = inputs[i];
+            if (extend) {
+                GroupElement below_modulus(0, wide_bits), nonnegative(0, wide_bits);
+                micWithDeltaValue(party_id, offsets[j + 1].value, &carry_interval,
+                                  1, &below_modulus, key.ExtKey.CarryKey.MICKey);
+                micWithDeltaValue(party_id, offsets[j + 2].value, &sign_interval,
+                                  1, &nonnegative, key.ExtKey.SignKey.MICKey);
+                x = GroupElement(x.value, wide_bits) -
+                    (one - below_modulus) * domain - (one - nonnegative) * domain;
             }
-            power_share = power_share + term;
+            deltas[i] = x + key.r_powers[1];
         }
-        powers[i] = power_share;
-    }
-
-    GroupElement result = selected_coefficients[0];
-    if (key.degree > 0) {
-        std::vector<GroupElement> mul_outputs(key.degree);
-        std::vector<GroupElement> mul_lhs(key.degree);
-        std::vector<GroupElement> mul_rhs(key.degree);
-        for (int i = 1; i <= key.degree; i++) {
-            mul_lhs[i - 1] = selected_coefficients[i];
-            mul_rhs[i - 1] = powers[i];
-            mul_outputs[i - 1] = GroupElement(0, key.wide_bits);
-        }
-        beaverMultOnlineOneRound(
-            party_id, mul_lhs.data(), mul_rhs.data(), key.MulAList.data(),
-            key.MulBList.data(), key.MulCList.data(), mul_outputs.data(),
-            key.degree);
-        for (const GroupElement& output : mul_outputs) {
-            result = result + output;
+        auto* selected = coefficients.data() + static_cast<size_t>(i) * (degree + 1);
+        for (int m = 0; m < segments; ++m) {
+            for (int power = 0; power <= degree; ++power) {
+                const auto coefficient = prescalePublicCoefficient(
+                    poly.coefficients[static_cast<size_t>(m) * (degree + 1) + power],
+                    poly.Bout, wide_bits, (degree - power) * poly.scale);
+                selected[power] = selected[power] + coefficient * indicators[m];
+            }
         }
     }
 
-    const int truncation = key.degree * key.scale;
+    if (degree == 0) {
+        for (int i = 0; i < count; ++i) {
+            outputs[i] = GroupElement(coefficients[i].value, poly.Bout);
+        }
+        return;
+    }
+
+    reconstruct(count, deltas.data(), wide_bits);
+    const int products = count * degree;
+    std::vector<GroupElement> lhs(products), rhs(products), a(products), b(products),
+        c(products), product(products);
+    std::vector<GroupElement> sums(count);
+    for (int i = 0; i < count; ++i) {
+        const auto& key = keys[i];
+        const auto* selected = coefficients.data() + static_cast<size_t>(i) * (degree + 1);
+        sums[i] = selected[0];
+        for (int power = 1; power <= degree; ++power) {
+            GroupElement power_share = zero;
+            for (int j = 0; j <= power; ++j) {
+                const uint64_t binom = binomialCoefficient(power, j);
+                const auto delta_power = publicPower(deltas[i].value, power - j, wide_bits);
+                const auto term = key.r_powers[j] * binom * delta_power.value;
+                power_share = power_share + ((j % 2 == 1) ? -term : term);
+            }
+            const int slot = i * degree + power - 1;
+            lhs[slot] = selected[power];
+            rhs[slot] = power_share;
+            a[slot] = key.MulAList[power - 1];
+            b[slot] = key.MulBList[power - 1];
+            c[slot] = key.MulCList[power - 1];
+        }
+    }
+
+    beaverMultOnlineOneRound(party_id, lhs.data(), rhs.data(), a.data(), b.data(),
+                             c.data(), product.data(), products);
+    for (int i = 0; i < count; ++i) {
+        for (int j = 0; j < degree; ++j) {
+            sums[i] = sums[i] + product[i * degree + j];
+        }
+    }
+
+    const int truncation = degree * poly.scale;
     if (truncation == 0) {
-        return GroupElement(result.value, key.Bout);
+        for (int i = 0; i < count; ++i) {
+            outputs[i] = GroupElement(sums[i].value, poly.Bout);
+        }
+        return;
     }
-    return signedTruncate(party_id, result, truncation, key.TruncKey);
+    if (count == 1) {
+        outputs[0] = signedTruncate(party_id, sums[0], truncation, first.TruncKey);
+        return;
+    }
+    std::vector<SignedTruncateKeyPack> truncations(count);
+    for (int i = 0; i < count; ++i) {
+        truncations[i] = keys[i].TruncKey;
+    }
+    signedTruncateBatch(party_id, sums.data(), truncation, truncations.data(),
+                        outputs, count);
 }
 
 }  // namespace dfss

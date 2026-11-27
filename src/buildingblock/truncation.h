@@ -16,5 +16,8 @@ void signedTruncateOfflineBatch(int party_id, int l, int s,
 
 GroupElement signedTruncate(int party_id, GroupElement input, int s,
                                const SignedTruncateKeyPack& key);
+void signedTruncateBatch(int party_id, const GroupElement* inputs, int s,
+                         const SignedTruncateKeyPack* keys,
+                         GroupElement* outputs, int count);
 
 }  // namespace dfss

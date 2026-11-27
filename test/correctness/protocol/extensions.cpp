@@ -543,12 +543,24 @@ void check_mic_poly_eval_batch(ResultLog& log,
     std::vector<MICPolyEvalKeyPack> keys(inputs.size());
     dfss::micPolyEvalOfflineBatch(
         party, poly, keys.data(), static_cast<int>(keys.size()));
+    std::vector<GroupElement> shares, outputs(inputs.size());
+    std::vector<uint64_t> expected;
+    shares.reserve(inputs.size());
+    expected.reserve(inputs.size());
+    for (const auto input : inputs) {
+        shares.push_back(split_share(input, poly.Bin, input + 43));
+        expected.push_back(expected_piecewise_poly_fixed(input, poly));
+    }
+    const int before = numRounds;
+    dfss::micPolyEvalBatch(party, shares.data(), poly, keys.data(),
+                          outputs.data(), static_cast<int>(inputs.size()));
+    const int openings = numRounds - before;
+    const int expected_openings = poly.degree == 0 ? 1 : 3 + (poly.scale > 0);
+    log.check_scalar(label + " opening count",
+                     GroupElement(party == SERVER ? openings : 0, 8),
+                     expected_openings);
+    log.check_vector(label, outputs.data(), expected, poly.Bout);
     for (size_t i = 0; i < inputs.size(); ++i) {
-        const auto input = inputs[i];
-        const auto share = split_share(input, poly.Bin, input + 43);
-        const auto output = dfss::micPolyEval(party, share, poly, keys[i]);
-        log.check_scalar(label + " input " + std::to_string(input),
-                         output, expected_piecewise_poly_fixed(input, poly));
         freeMICPolyEvalKeyPack(keys[i]);
     }
 }

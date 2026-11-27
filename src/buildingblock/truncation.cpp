@@ -84,4 +84,32 @@ GroupElement signedTruncate(int party_id, GroupElement input, int s,
     return segmented_ge.first + carry;
 }
 
+void signedTruncateBatch(int party_id, const GroupElement* inputs, int s,
+                         const SignedTruncateKeyPack* keys,
+                         GroupElement* outputs, int count) {
+    if (count <= 0 || s <= 0 || s >= 31) {
+        throw std::invalid_argument("signedTruncateBatch invalid parameters");
+    }
+    const int output_bits = keys[0].Bout;
+    const GroupElement one(static_cast<uint64_t>(party_id - 2), output_bits);
+    const PublicInterval carry_interval = {0, uint64_t(1) << s};
+    std::vector<GroupElement> highs(count), lows(count), no_carries(count);
+    std::vector<MICKeyPack> carry_keys(count);
+    for (int i = 0; i < count; ++i) {
+        if (keys[i].s != s || keys[i].Bin != s || keys[i].Bout != output_bits ||
+            inputs[i].bitsize != s + output_bits) {
+            throw std::invalid_argument("signedTruncateBatch bit length mismatch");
+        }
+        auto [high, low] = segment(inputs[i], s);
+        highs[i] = high;
+        lows[i] = GroupElement(low.value, s + 1);
+        carry_keys[i] = keys[i].CarryKey.MICKey;
+    }
+    micBatch(party_id, lows.data(), count, &carry_interval, 1,
+             no_carries.data(), carry_keys.data());
+    for (int i = 0; i < count; ++i) {
+        outputs[i] = highs[i] + (one - no_carries[i]);
+    }
+}
+
 }  // namespace dfss

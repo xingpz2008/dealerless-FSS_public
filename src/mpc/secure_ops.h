@@ -147,6 +147,12 @@ void beaver_mult_online(int party_id, GroupElement* input0, GroupElement* input1
                         const GroupElement* a, const GroupElement* b, const GroupElement* c,
                         GroupElement* output, int size, Peer* player);
 
+// Multiply independent pairs in one ring with a single batched opening.
+void beaverMultOnlineOneRound(int party_id, const GroupElement* input0,
+                              const GroupElement* input1, const GroupElement* a,
+                              const GroupElement* b, const GroupElement* c,
+                              GroupElement* output, int size);
+
 void B2A(int party_id, u8* x, GroupElement* y, int size, int bw_y, Peer* player);
 
 GroupElement B2A(int party_id, u8 x, int bw_y, Peer* player);

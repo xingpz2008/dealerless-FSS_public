@@ -174,9 +174,8 @@ void evaluateBatch(const Features* samples, int count, bool useLut,
             dfss::publicLutBatch(party, inputs.data(), total, table,
                                  lutKeys.data(), values.data());
         } else {
-            for (int i = 0; i < total; ++i) {
-                values[i] = dfss::micPolyEval(party, inputs[i], spline, splineKeys[i]);
-            }
+            dfss::micPolyEvalBatch(party, inputs.data(), spline,
+                                  splineKeys.data(), values.data(), total);
         }
         for (int i = 0; i < count; ++i) {
             Features row;

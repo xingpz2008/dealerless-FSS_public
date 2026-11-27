@@ -17,4 +17,10 @@ GroupElement micPolyEval(int party_id, GroupElement input,
                          const PublicPiecewisePolyData& poly,
                          const MICPolyEvalKeyPack& key);
 
+// Open each dependency stage once across inputs with the same public spline.
+void micPolyEvalBatch(int party_id, const GroupElement* inputs,
+                     const PublicPiecewisePolyData& poly,
+                     const MICPolyEvalKeyPack* keys, GroupElement* outputs,
+                     int count);
+
 }  // namespace dfss

@@ -1227,6 +1227,36 @@ void beaver_mult_online(int party_id, GroupElement* input0, GroupElement* input1
     }
 }
 
+void beaverMultOnlineOneRound(int party_id, const GroupElement* input0,
+                              const GroupElement* input1,
+                              const GroupElement* a,
+                              const GroupElement* b,
+                              const GroupElement* c,
+                              GroupElement* output, int size) {
+    if (size <= 0) {
+        return;
+    }
+    const int bitsize = input0[0].bitsize;
+    std::vector<GroupElement> opened(2 * size, GroupElement(0, bitsize));
+    for (int i = 0; i < size; i++) {
+        if (input0[i].bitsize != bitsize || input1[i].bitsize != bitsize ||
+            a[i].bitsize != bitsize || b[i].bitsize != bitsize ||
+            c[i].bitsize != bitsize) {
+            throw std::invalid_argument(
+                "one-round Beaver multiplication requires one ring size");
+        }
+        opened[i] = input0[i] - a[i];
+        opened[size + i] = input1[i] - b[i];
+    }
+    reconstruct(2 * size, opened.data(), bitsize);
+    for (int i = 0; i < size; i++) {
+        const GroupElement& alpha = opened[i];
+        const GroupElement& beta = opened[size + i];
+        output[i] = c[i] + b[i] * alpha + a[i] * beta +
+                    alpha * beta * static_cast<uint64_t>(party_id - SERVER);
+    }
+}
+
 void B2A(int party_id, u8* x, GroupElement* y, int size, int bw_y, Peer* player){
     // follows the implementation from CryptFlow EzPC SCI
     assert(bw_y <= 64 && bw_y >= 1);
